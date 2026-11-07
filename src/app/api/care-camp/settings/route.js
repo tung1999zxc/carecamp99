@@ -1,0 +1,44 @@
+import { NextResponse } from "next/server";
+import { getUserFromRequest } from "@/lib/auth";
+import { getOwnerContext } from "@/lib/carecamp";
+import { getSettings, saveSettings } from "@/lib/careService";
+
+export async function GET(req) {
+  const user = await getUserFromRequest(req);
+  if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
+  const { ownerKey } = await getOwnerContext(user);
+  const s = await getSettings(ownerKey);
+  return NextResponse.json({
+    ok: true,
+    settings: {
+      maxSpend: s.maxSpend,
+      maxPrice: s.maxPrice,
+      maxCpm: s.maxCpm,
+      useCpl: s.useCpl,
+      useCpc: s.useCpc,
+      isRunning: s.isRunning,
+      adsetIds: s.adsetIds,
+      lastRunAt: s.lastRunAt,
+    },
+  });
+}
+
+export async function PUT(req) {
+  const user = await getUserFromRequest(req);
+  if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
+  const { ownerKey } = await getOwnerContext(user);
+  const body = await req.json();
+
+  const patch = {};
+  if (body.maxSpend !== undefined) patch.maxSpend = Number(body.maxSpend) || 0;
+  if (body.maxPrice !== undefined) patch.maxPrice = Number(body.maxPrice) || 0;
+  if (body.maxCpm !== undefined) patch.maxCpm = Number(body.maxCpm) || 0;
+  if (body.useCpl !== undefined) patch.useCpl = !!body.useCpl;
+  if (body.useCpc !== undefined) patch.useCpc = !!body.useCpc;
+  if (body.isRunning !== undefined) patch.isRunning = !!body.isRunning;
+  if (body.adsetIds !== undefined)
+    patch.adsetIds = Array.isArray(body.adsetIds) ? body.adsetIds.map(String) : [];
+
+  const s = await saveSettings(ownerKey, patch);
+  return NextResponse.json({ ok: true, settings: s });
+}

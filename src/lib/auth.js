@@ -1,0 +1,84 @@
+import crypto from "crypto";
+import { cookies } from "next/headers";
+import { connectDB } from "./db";
+import { User } from "./models";
+
+const COOKIE_NAME = "cc_session";
+const MAX_AGE = 60 * 60 * 24 * 30; // 30 ngày
+
+function secret() {
+  return process.env.AUTH_SECRET || "care-camp-default-secret";
+}
+
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.pbkdf2Sync(password, salt, 10000, 64, "sha512").toString("hex");
+  return `${salt}:${hash}`;
+}
+
+export function verifyPassword(password, stored) {
+  if (!stored || !stored.includes(":")) return false;
+  const [salt, hash] = stored.split(":");
+  const test = crypto.pbkdf2Sync(password, salt, 10000, 64, "sha512").toString("hex");
+  return crypto.timingSafeEqual(Buffer.from(hash, "hex"), Buffer.from(test, "hex"));
+}
+
+export function signSession(payload) {
+  const data = JSON.stringify(payload);
+  const sig = crypto.createHmac("sha256", secret()).update(data).digest("hex");
+  return Buffer.from(`${data}.${sig}`).toString("base64url");
+}
+
+export function verifySession(token) {
+  try {
+    const raw = Buffer.from(token, "base64url").toString();
+    const idx = raw.lastIndexOf(".");
+    const data = raw.slice(0, idx);
+    const sig = raw.slice(idx + 1);
+    const expect = crypto.createHmac("sha256", secret()).update(data).digest("hex");
+    if (sig !== expect) return null;
+    return JSON.parse(data);
+  } catch {
+    return null;
+  }
+}
+
+export function createSessionCookie(res, user) {
+  const token = signSession({ id: user._id.toString(), role: user.role });
+  res.cookies.set(COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    maxAge: MAX_AGE,
+  });
+}
+
+export function clearSessionCookie(res) {
+  res.cookies.set(COOKIE_NAME, "", { httpOnly: true, path: "/", maxAge: 0 });
+}
+
+/** Lấy user hiện tại từ cookie (server component) */
+export async function getCurrentUser() {
+  const token = cookies().get(COOKIE_NAME)?.value;
+  if (!token) return null;
+  const session = verifySession(token);
+  if (!session) return null;
+  await connectDB();
+  const user = await User.findById(session.id);
+  if (!user || !user.active) return null;
+  return user;
+}
+
+/** Lấy user hiện tại từ request (route handler) */
+export async function getUserFromRequest(req) {
+  const token = req.cookies?.get?.(COOKIE_NAME)?.value;
+  if (!token) return null;
+  const session = verifySession(token);
+  if (!session) return null;
+  await connectDB();
+  const user = await User.findById(session.id);
+  if (!user || !user.active) return null;
+  return user;
+}
+
+export const SESSION_COOKIE = COOKIE_NAME;

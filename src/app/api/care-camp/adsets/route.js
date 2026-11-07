@@ -1,0 +1,250 @@
+import { NextResponse } from "next/server";
+import { getUserFromRequest } from "@/lib/auth";
+import { getOwnerContext } from "@/lib/carecamp";
+import {
+  cleanIds,
+  getEmployeeSettings,
+  getSharedAdItems,
+  invalidateAccountSnapshot,
+  notifyTelegram,
+  recordEmployeeSamples,
+  saveEmployeeSettings,
+} from "@/lib/careCampService";
+import { setAdsetStatus, setCampaignStatus } from "@/lib/meta";
+import { bucketAccountTokens, resolveAccountToken } from "@/lib/adAccountAdmin";
+import { CampLog } from "@/lib/models";
+
+export const dynamic = "force-dynamic";
+export const maxDuration = 300;
+
+/*
+ * Đọc Meta đi qua getSharedAdItems: cùng một tài khoản chỉ gọi Graph
+ * một lần mỗi 50 giây. Cron và tab trình duyệt dùng chung snapshot trong DB.
+ */
+
+/**
+ * GET /api/care-camp/adsets?ids=123,456&type=adsets
+ *   - Lấy nhóm đang phân phối + chỉ số hôm nay của từng nhóm.
+ *   - TỰ ĐỘNG ghi snapshot + báo cáo ngày vào DB.
+ *
+ * POST /api/care-camp/adsets  { adsetId, action: "pause" | "resume" }
+ * POST /api/care-camp/adsets  { type: "campaign", campaignId, action: "pause" }
+ */
+export async function GET(req) {
+  const user = await getUserFromRequest(req);
+  if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
+
+  const url = new URL(req.url);
+  const type = url.searchParams.get("type") || "adsets";
+  const fresh = url.searchParams.get("fresh") === "1";
+  const ids = cleanIds(url.searchParams.get("ids"));
+  const ctx = await getOwnerContext(user);
+
+  if (!ids.length) {
+    return NextResponse.json({ error: "Thiếu danh sách ID tài khoản" }, { status: 400 });
+  }
+
+  let buckets = [];
+  try {
+    buckets = await bucketAccountTokens(ctx.ownerKey, ids, ctx.token);
+  } catch {
+    buckets = ctx.token ? [{ token: ctx.token, ids }] : [];
+  }
+  if (!buckets.length) {
+    return NextResponse.json(
+      {
+        error:
+          "Chưa cấu hình Access Token. Hãy nhập token ở trang Care Camp hoặc bấm 'Lấy token tự động'.",
+      },
+      { status: 400 }
+    );
+  }
+
+  // Mỗi tài khoản dùng token của nick đang giữ nó.
+  // fresh=1 là bấm tay "Tải nhóm" — bỏ qua snapshot 50 giây.
+  const data = [];
+  for (const bucket of buckets) {
+    const part = await getSharedAdItems(ctx.ownerKey, bucket.ids, bucket.token, {
+      force: fresh,
+      type,
+    });
+    data.push(...part);
+  }
+
+  // ---- TỰ ĐỘNG LƯU BÁO CÁO ----
+  let autoSaved = null;
+  if (type === "adsets") {
+    try {
+      const allItems = data.flatMap((acc) =>
+        (acc.items || [])
+          // Chỉ ghi báo cáo cho nhóm ĐANG PHÂN PHỐI (có tiêu/hiển thị hôm nay).
+          // Nhóm ACTIVE mới chưa tiêu vẫn trả về cho UI nhưng không ghi báo cáo.
+          .filter((it) => it.delivering !== false)
+          .map((it) => ({
+            ...it,
+            accountId: acc.accountId,
+            accountName: acc.accountName,
+          }))
+      );
+      await recordEmployeeSamples(ctx.ownerKey, ctx.employeeName, allItems);
+      autoSaved = { totalAdsets: allItems.length };
+    } catch (e) {
+      console.error("Lỗi tự động lưu báo cáo care camp:", e);
+    }
+  }
+
+  return NextResponse.json({
+    data,
+    type,
+    date: new Date().toISOString(),
+    autoSaved,
+  });
+}
+
+export async function POST(req) {
+  const user = await getUserFromRequest(req);
+  if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
+
+  const body = await req.json();
+  const ctx = await getOwnerContext(user);
+
+  /* ---- Lưu token + danh sách tài khoản QC (trang "Tài khoản") ---- */
+  if (body.action === "save-profile") {
+    const accounts = String(body.accountIds || "")
+      .split(/[\s,;]+/)
+      .map((s) => s.replace(/^act_/i, "").trim())
+      .filter(Boolean)
+      .map((id) => ({ id, name: id }));
+
+    await saveEmployeeSettings(ctx.ownerKey, {
+      token: (body.accessToken || "").trim(),
+      accounts,
+    });
+
+    return NextResponse.json({
+      ok: true,
+      message: "Đã lưu token & tài khoản QC của bạn",
+    });
+  }
+
+  const isCampaign = body.type === "campaign";
+  const id = isCampaign ? body.campaignId : body.adsetId;
+  if (!id) return NextResponse.json({ error: "Thiếu ID" }, { status: 400 });
+
+  const status = body.action === "resume" ? "ACTIVE" : "PAUSED";
+
+  // Lấy tên/nhóm từ cấu hình giám sát nếu body không gửi kèm
+  let adsetName = body.name || "";
+  let campaignName = body.campaignName || "";
+  let accountId = body.accountId || "";
+  if (!adsetName || !campaignName) {
+    try {
+      const settings = await getEmployeeSettings(ctx.ownerKey);
+      const conf = (settings.monitored || []).find(
+        (m) => String(m.adsetId) === String(id)
+      );
+      if (conf) {
+        adsetName = adsetName || conf.name || "";
+        campaignName = campaignName || conf.campaignName || "";
+        accountId = accountId || conf.accountId || "";
+      }
+    } catch {
+      /* bỏ qua */
+    }
+  }
+
+  let token = ctx.token;
+  if (accountId) {
+    try {
+      const linked = await resolveAccountToken(ctx.ownerKey, accountId);
+      if (linked) token = linked;
+    } catch {
+      /* dùng token chính */
+    }
+  }
+  if (!token) {
+    return NextResponse.json({ error: "Chưa cấu hình Access Token" }, { status: 400 });
+  }
+
+  try {
+    if (isCampaign) {
+      await setCampaignStatus(id, token, status, accountId);
+    } else {
+      await setAdsetStatus(id, token, status, accountId);
+    }
+  } catch (e) {
+    const code = e?.metaError?.code;
+    const sub = e?.metaError?.error_subcode;
+    let msg;
+    if (code === 613) {
+      msg =
+        "Meta Ads API giới hạn 1 thay đổi mỗi 30 giây. Hãy đợi ~30s rồi thử lại.";
+    } else if (code === 100 && sub === 3858634) {
+      msg =
+        "Meta yêu cầu nhà quảng cáo đã xác minh để bật lại nhóm này. Hãy bật 'Quản cáo đã xác minh' trong cấu hình tài khoản QC rồi thử lại.";
+    } else {
+      msg = e.message || "Lỗi Meta API";
+    }
+    return NextResponse.json({ error: msg, success: false }, { status: 400 });
+  }
+
+  // ---- Ghi lại snapshot + báo cáo sau khi bật/tắt ----
+  if (!isCampaign) {
+    // Cache đã cũ (trạng thái vừa đổi) -> xoá để lần đọc sau lấy dữ liệu mới
+    try {
+      await invalidateAccountSnapshot(ctx.ownerKey, accountId);
+    } catch {
+      /* bỏ qua */
+    }
+    try {
+      await recordEmployeeSamples(ctx.ownerKey, ctx.employeeName, [
+        {
+          id,
+          name: adsetName,
+          status,
+          accountId,
+          accountName: body.accountName || "",
+          campaignId: body.campaignId || "",
+          campaignName,
+          metrics: body.metrics || {},
+        },
+      ]);
+    } catch (e) {
+      console.error("Lỗi lưu báo cáo sau khi bật/tắt:", e);
+    }
+
+    // Ghi nhật ký thao tác tay
+    try {
+      await CampLog.create({
+        ownerKey: ctx.ownerKey,
+        employeeName: ctx.employeeName,
+        type: status === "PAUSED" ? "manual_pause" : "manual_resume",
+        adsetId: id,
+        adsetName,
+        campaignName,
+        accountId,
+        message:
+          status === "PAUSED"
+            ? `TẮT TAY nhóm "${adsetName || id}"`
+            : `BẬT TAY nhóm "${adsetName || id}"`,
+      });
+    } catch (e) {
+      console.error("Lỗi ghi log thao tác tay:", e);
+    }
+  }
+
+  if (status === "PAUSED") {
+    try {
+      const settings = await getEmployeeSettings(ctx.ownerKey);
+      const tk = body.accountName || accountId || "";
+      const text = isCampaign
+        ? `✂️ <b>TẮT CHIẾN DỊCH</b> ✂️\n- TK: ${tk}\n- Chiến dịch: ${campaignName || id}`
+        : `✂️ <b>TẮT NHÓM</b> ✂️\n- TK: ${tk}\n- Nhóm: ${adsetName || id}\n- Chiến dịch: ${campaignName || "—"}`;
+      await notifyTelegram(settings, text, user);
+    } catch (e) {
+      console.error("Lỗi gửi Telegram khi tắt tay:", e);
+    }
+  }
+
+  return NextResponse.json({ success: true, status });
+}

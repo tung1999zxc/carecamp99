@@ -1,0 +1,1216 @@
+import { connectDB } from "./db";
+import {
+  CampAdsetConfig,
+  CampDailyStat,
+  CampLog,
+  CampSettings,
+  CareCampEmployee,
+  User,
+} from "./models";
+import { fetchAdsets, setAdsetStatus, pauseCampaign, GRAPH_BASE } from "./meta";
+import { accountTokenMap, bucketAccountTokens, ensureLegacyToken } from "./adAccountAdmin";
+import {
+  ADSETS_CACHE_TTL_MS,
+  getCachedAdsets,
+  setCachedAdsets,
+  getAdsetFromCache,
+  invalidateAccount,
+} from "./careCampCache";
+import { sendTelegram } from "./telegram";
+import { todayKey } from "./utils";
+
+export const DEFAULTS = {
+  maxSpend: 10000,
+  maxPrice: 12000,
+  maxCpm: 50000,
+};
+
+function toNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export function fmtVnd(n) {
+  return toNumber(n).toLocaleString("vi-VN");
+}
+
+export function maskToken(token) {
+  if (!token) return "";
+  const s = String(token);
+  return s.length <= 8 ? "••••" : `••••••${s.slice(-6)}`;
+}
+
+export function cleanIds(raw) {
+  return String(raw || "")
+    .split(/[\s,;]+/)
+    .map((s) => String(s).trim().replace(/^act_/i, "").replace(/[^\w]/g, ""))
+    .filter(Boolean);
+}
+
+/* ------------------------------------------------------------------ *
+ *  Cấu hình của 1 nhân viên (token + tài khoản + ngưỡng + nhóm đang giám sát)
+ * ------------------------------------------------------------------ */
+export async function getEmployeeSettings(ownerKey) {
+  await connectDB();
+  const emp = await CareCampEmployee.findOne({ employeeKey: ownerKey }).lean();
+  const s = await CampSettings.findOne({ ownerKey }).lean();
+
+  const accounts = (emp?.accountIds || []).map((id) => {
+    const clean = String(id).replace(/^act_/i, "");
+    return { id: clean, name: clean };
+  });
+
+  return {
+    ownerKey,
+    employeeName: emp?.name || ownerKey,
+    token: emp?.accessToken || "",
+    accounts,
+    maxSpend: s?.maxSpend ?? DEFAULTS.maxSpend,
+    maxPrice: s?.maxPrice ?? DEFAULTS.maxPrice,
+    maxCpm: s?.maxCpm ?? DEFAULTS.maxCpm,
+    useCpl: !!s?.useCpl,
+    useCpc: !!s?.useCpc,
+    pauseCampaignToo: !!s?.pauseCampaignToo,
+    running: !!s?.isRunning,
+    monitored: Array.isArray(s?.monitored) ? s.monitored : [],
+    prevResults: s?.prevResults || {},
+    lastRunAt: s?.lastRunAt || null,
+  };
+}
+
+export async function saveEmployeeSettings(ownerKey, patch) {
+  await connectDB();
+
+  if (patch.token !== undefined || patch.accounts !== undefined) {
+    const empPatch = {};
+    if (patch.token !== undefined) empPatch.accessToken = patch.token;
+    if (patch.accounts !== undefined)
+      empPatch.accountIds = (patch.accounts || []).map((a) => {
+        const id = String(a.id || "").replace(/^act_/i, "").trim();
+        return `act_${id}`;
+      });
+    await CareCampEmployee.findOneAndUpdate(
+      { employeeKey: ownerKey },
+      { $set: empPatch, $setOnInsert: { employeeKey: ownerKey } },
+      { upsert: true }
+    );
+    if (patch.token) {
+      try {
+        await ensureLegacyToken(ownerKey);
+      } catch (e) {
+        console.error("Đồng bộ token chính:", e);
+      }
+    }
+  }
+
+  const sPatch = {};
+  ["maxSpend", "maxPrice", "maxCpm"].forEach((k) => {
+    if (patch[k] !== undefined && patch[k] !== null && patch[k] !== "")
+      sPatch[k] = toNumber(patch[k]);
+  });
+  ["useCpl", "useCpc", "pauseCampaignToo"].forEach((k) => {
+    if (typeof patch[k] === "boolean") sPatch[k] = patch[k];
+  });
+  if (patch.running !== undefined) sPatch.isRunning = !!patch.running;
+  if (patch.monitored !== undefined)
+    sPatch.monitored = (patch.monitored || []).map((m) => ({
+      adsetId: String(m.adsetId || "").trim(),
+      accountId: String(m.accountId || "").trim(),
+      accountName: String(m.accountName || "").trim(),
+      name: String(m.name || "").trim(),
+      campaignName: String(m.campaignName || "").trim(),
+      campaignId: String(m.campaignId || "").trim(),
+      maxSpend: toNumber(m.maxSpend),
+      maxPrice: toNumber(m.maxPrice),
+      maxCpm: toNumber(m.maxCpm),
+    }));
+  if (patch.prevResults !== undefined) sPatch.prevResults = patch.prevResults;
+
+  await CampSettings.findOneAndUpdate(
+    { ownerKey },
+    { $set: sPatch, $setOnInsert: { ownerKey } },
+    { upsert: true }
+  );
+
+  return getEmployeeSettings(ownerKey);
+}
+
+const ZERO_DECIMAL = new Set([
+  "VND", "JPY", "KRW", "CLP", "PYG", "VUV",
+  "XAF", "XOF", "XPF", "BIF", "DJF", "GNF", "KMF", "MGA", "RWF", "UGX",
+]);
+
+function majorUnits(raw, currency) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return ZERO_DECIMAL.has(String(currency || "").toUpperCase()) ? n : n / 100;
+}
+
+const accountNameCache =
+  globalThis.__ccAccNames || (globalThis.__ccAccNames = new Map());
+
+async function accountLabel(token, accountId) {
+  const id = String(accountId || "").replace(/^act_/i, "");
+  if (!id) return "";
+  if (accountNameCache.has(id)) return accountNameCache.get(id);
+  const cachedName = getCachedAdsets("adsets", id)?.accountName;
+  if (cachedName && cachedName !== id) {
+    accountNameCache.set(id, cachedName);
+    return cachedName;
+  }
+  if (!token) return id;
+  try {
+    const url = new URL(`${GRAPH_BASE}/act_${id}`);
+    url.searchParams.set("fields", "name");
+    url.searchParams.set("access_token", token);
+    const data = await (await fetch(url.toString(), { cache: "no-store" })).json();
+    const name = data?.name || id;
+    accountNameCache.set(id, name);
+    return name;
+  } catch {
+    return id;
+  }
+}
+
+/**
+ * Gửi Telegram cho người gắn với ownerKey.
+ * Admin dùng ownerKey "global" nên không khớp email/employeeKey —
+ * khi đó gửi cho user role admin và bot/chat trong .env.
+ */
+export async function notifyTelegram(settings, text, extraUser) {
+  try {
+    await connectDB();
+    const key = settings?.ownerKey || "";
+    const or = [{ email: key }, { employeeKey: key }];
+    if (key === "global") or.push({ role: "admin" });
+    const linked = key ? await User.find({ $or: or }).lean() : [];
+    const targets = extraUser ? [extraUser, ...linked] : linked;
+    const seen = new Set();
+    let delivered = false;
+
+    for (const u of targets) {
+      const token = u?.telegramBotToken || process.env.TELEGRAM_BOT_TOKEN || "";
+      const chat = u?.telegramChatId || process.env.TELEGRAM_CHAT_ID || "";
+      if (!token || !chat) continue;
+      const sig = `${token}|${chat}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      const res = await sendTelegram(u, text);
+      if (res?.ok) delivered = true;
+    }
+
+    if (!seen.size) {
+      const res = await sendTelegram(null, text);
+      return !!res?.ok;
+    }
+    return delivered;
+  } catch (e) {
+    console.error("Lỗi gửi Telegram:", e);
+    return false;
+  }
+}
+
+/** Nhắc lại tối đa 30 phút / tài khoản khi vẫn dưới ngưỡng (cron quét mỗi phút). */
+const LOW_BALANCE_COOLDOWN_MS = 30 * 60 * 1000;
+const lowBalCache =
+  globalThis.__ccLowBal || (globalThis.__ccLowBal = new Map());
+
+/**
+ * Tài khoản trả trước hoặc có trần chi tiêu còn dưới 10.000đ
+ * thì báo Telegram, cùng kiểu tin của extension.
+ */
+async function warnLowBalances(settings, liveByAdset, tokenFor) {
+  const tokenOf =
+    typeof tokenFor === "function" ? tokenFor : () => settings?.token || "";
+  if (!settings?.token && typeof tokenFor !== "function") return;
+  const ids = new Set();
+  for (const a of settings.accounts || []) {
+    const id = String(a.id || "").replace(/^act_/i, "");
+    if (id) ids.add(id);
+  }
+  for (const m of settings.monitored || []) {
+    const id = String(m.accountId || "").replace(/^act_/i, "");
+    if (id) ids.add(id);
+  }
+  if (!ids.size) return;
+
+  const groupsOf = (accountId) => {
+    const cached = getCachedAdsets("adsets", accountId);
+    if (cached?.items?.length) {
+      return cached.items
+        .filter((it) => (it.effectiveStatus || it.status || "ACTIVE") === "ACTIVE")
+        .map((it) => ({
+          name: it.name || it.id,
+          spend: it.metrics?.spend || 0,
+          cpa:
+            (it.metrics?.conversations || 0) > 0
+              ? Math.round(it.metrics.spend / it.metrics.conversations)
+              : 0,
+          slmess: it.metrics?.conversations || 0,
+        }));
+    }
+    const out = [];
+    for (const g of liveByAdset?.values?.() || []) {
+      if (String(g.accountId || "").replace(/^act_/i, "") === accountId) out.push(g);
+    }
+    return out;
+  };
+
+  for (const id of ids) {
+    try {
+      const token = tokenOf(id);
+      if (!token) continue;
+      // Số dư đã lấy cùng lúc tải danh sách nhóm — không gọi Graph lần nữa.
+      let acc = getCachedAdsets("adsets", id)?.finance || null;
+      if (!acc) {
+        const url = new URL(`${GRAPH_BASE}/act_${id}`);
+        url.searchParams.set(
+          "fields",
+          "name,currency,balance,is_prepay_account,spend_cap,amount_spent"
+        );
+        url.searchParams.set("access_token", token);
+        acc = await (await fetch(url.toString(), { cache: "no-store" })).json();
+      }
+      if (acc?.error || !acc) continue;
+
+      const currency = acc.currency || "VND";
+      const cap = majorUnits(acc.spend_cap, currency);
+      const spent = majorUnits(acc.amount_spent, currency);
+      // Trần chi tiêu = 0 nghĩa là không giới hạn — không đoán số dư từ số nợ.
+      if (!(cap > 0)) continue;
+      const remaining = cap - spent;
+
+      const threshold = currency === "VND" ? 10000 : 10;
+      if (remaining >= threshold) continue;
+
+      const cacheKey = `${settings.ownerKey}|${id}`;
+      const last = lowBalCache.get(cacheKey) || 0;
+      if (Date.now() - last < LOW_BALANCE_COOLDOWN_MS) continue;
+
+      const accountName = acc.name || id;
+      accountNameCache.set(id, accountName);
+      const groups = groupsOf(id);
+      const groupText = groups.length
+        ? groups
+            .map(
+              (g) =>
+                `🔹 <b>${g.name}</b>\n` +
+                `- Đã tiêu: ${fmtVnd(g.spend)} đ\n` +
+                `- Giá KQ: ${fmtVnd(g.cpa)} đ\n` +
+                `- SL mess: ${Math.round(g.slmess || 0).toLocaleString("vi-VN")}`
+            )
+            .join("\n----------------------\n")
+        : "Không có nhóm đang chạy";
+
+      const ok = await notifyTelegram(
+        settings,
+        `⚠️ <b>SẾP ƠI, TÀI KHOẢN SẮP HẾT TIỀN!</b> ⚠️\n` +
+          `- TK: ${accountName}\n` +
+          `- ID: <code>${id}</code>\n` +
+          `- Dư hiện tại: ${fmtVnd(Math.round(remaining))} đ\n\n` +
+          `📊 <b>Nhóm đang chạy:</b>\n${groupText}`
+      );
+      if (ok) lowBalCache.set(cacheKey, Date.now());
+    } catch {
+      /* một tài khoản lỗi không chặn các tài khoản khác */
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ *  Chỉ số chuẩn hoá (giống extension)
+ * ------------------------------------------------------------------ */
+export function extractMetrics(adset) {
+  const insights = adset?.insights?.data?.[0] || null;
+  let conversations = 0;
+  const messAction = (insights?.actions || []).find((a) =>
+    String(a.action_type || "").includes("messaging_conversation_started")
+  );
+  if (messAction) conversations = toNumber(messAction.value);
+
+  return {
+    spend: toNumber(insights?.spend),
+    impressions: toNumber(insights?.impressions),
+    reach: toNumber(insights?.reach),
+    cpm: toNumber(insights?.cpm),
+    clicks: toNumber(insights?.clicks),
+    inlineLinkClicks: toNumber(insights?.inline_link_clicks),
+    conversations,
+    results: conversations,
+  };
+}
+
+/** CPC > CPL > CPR (giống extension) */
+export function pickResult(metrics, useCpl, useCpc, optimizationGoal = "") {
+  if (useCpc && metrics.inlineLinkClicks > 0)
+    return { count: metrics.inlineLinkClicks, type: "cpc", label: "CPC (Click Link)" };
+  if (useCpl && metrics.conversations > 0)
+    return { count: metrics.conversations, type: "cpl", label: "CPL (Hội thoại)" };
+  if (metrics.conversations > 0)
+    return { count: metrics.conversations, type: "cpr", label: "CPR (Hội thoại)" };
+  if (optimizationGoal === "LINK_CLICKS" && metrics.inlineLinkClicks > 0)
+    return { count: metrics.inlineLinkClicks, type: "cpc", label: "CPC (Click Link)" };
+  return { count: 0, type: "cpr", label: "Hội thoại" };
+}
+
+/* ------------------------------------------------------------------ *
+ *  Lấy nhóm quảng cáo theo danh sách ID tài khoản (nhóm ĐANG PHÂN PHỐI)
+ * ------------------------------------------------------------------ */
+export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
+  const isCampaign = type === "campaigns";
+  const bypassCache = !!options.bypassCache;
+  const out = [];
+
+  for (const rawId of ids) {
+    const accountId = String(rawId).replace(/^act_/i, "");
+    if (!accountId) continue;
+    const actId = `act_${accountId}`;
+
+    // ---- DÙNG CACHE nếu có (tránh gọi trùng Meta trong cùng một nhịp quét) ----
+    if (!bypassCache) {
+      const cached = getCachedAdsets(type, accountId);
+      if (cached) {
+        out.push(cached);
+        continue;
+      }
+    }
+
+    // Một request lấy tên + số dư. warnLowBalances dùng lại `finance`, không gọi thêm.
+    let accountName = accountId;
+    let currency = "";
+    let finance = null;
+    try {
+      const accUrl = new URL(`${GRAPH_BASE}/${actId}`);
+      accUrl.searchParams.set(
+        "fields",
+        "name,currency,balance,is_prepay_account,spend_cap,amount_spent"
+      );
+      accUrl.searchParams.set("access_token", token);
+      const accRes = await fetch(accUrl.toString(), { cache: "no-store" });
+      const accData = await accRes.json();
+      if (!accData?.error) {
+        if (accData?.name) accountName = accData.name;
+        currency = accData?.currency || "";
+        finance = {
+          name: accData?.name || accountId,
+          currency: accData?.currency || "VND",
+          balance: accData?.balance,
+          is_prepay_account: accData?.is_prepay_account,
+          spend_cap: accData?.spend_cap,
+          amount_spent: accData?.amount_spent,
+        };
+        if (accData?.name) accountNameCache.set(accountId, accData.name);
+      }
+    } catch {
+      /* bỏ qua */
+    }
+
+    const fields = isCampaign
+      ? "id,name,status,effective_status,daily_budget,lifetime_budget,insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
+      : "id,name,status,effective_status,optimization_goal,daily_budget,lifetime_budget,start_time,stop_time,campaign{id,name},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}";
+
+    const listUrl = new URL(`${GRAPH_BASE}/${actId}/${isCampaign ? "campaigns" : "adsets"}`);
+    listUrl.searchParams.set("fields", fields);
+    listUrl.searchParams.set("limit", "500");
+    listUrl.searchParams.set(
+      "filtering",
+      JSON.stringify([
+        { field: "effective_status", operator: "IN", value: ["ACTIVE"] },
+      ])
+    );
+    listUrl.searchParams.set("access_token", token);
+
+    let listData;
+    try {
+      const listRes = await fetch(listUrl.toString(), { cache: "no-store" });
+      listData = await listRes.json();
+    } catch (e) {
+      out.push({
+        accountId,
+        accountName,
+        currency,
+        error: e?.message || "Lỗi mạng",
+        items: [],
+      });
+      continue;
+    }
+
+    if (listData?.error) {
+      out.push({
+        accountId,
+        accountName,
+        currency,
+        error: listData.error.message,
+        items: [],
+      });
+      continue;
+    }
+
+    // Giữ TẤT CẢ nhóm ACTIVE (kể cả nhóm mới chưa tiêu tiền).
+    // `delivering` = đã có tiêu tiền HOẶC đã có hiển thị hôm nay.
+    // UI dùng `delivering` để lọc, nhưng vẫn cần thấy nhóm mới để chọn giám sát.
+    const items = (listData.data || [])
+      .map((node) => {
+        const metrics = extractMetrics(node);
+        return {
+          id: node.id,
+          name: node.name,
+          status: node.effective_status || node.status,
+          effectiveStatus: node.effective_status || "",
+          optimizationGoal: node.optimization_goal || "",
+          dailyBudget: toNumber(node.daily_budget),
+          lifetimeBudget: toNumber(node.lifetime_budget),
+          startTime: node.start_time || null,
+          stopTime: node.stop_time || null,
+          campaignId: node.campaign?.id || "",
+          campaignName: node.campaign?.name || "",
+          accountId,
+          accountName,
+          metrics,
+          delivering: metrics.spend > 0 || metrics.impressions > 0,
+        };
+      });
+
+    const entry = {
+      accountId,
+      accountName,
+      currency,
+      finance,
+      error: null,
+      items,
+    };
+    // Lưu cache để các request sau trong 25s tới không gọi lại Meta
+    setCachedAdsets(type, accountId, entry);
+    out.push(entry);
+  }
+
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function cleanAccountId(raw) {
+  return String(raw || "").replace(/^act_/i, "").trim();
+}
+
+/**
+ * Giành quyền đọc Graph cho 1 tài khoản.
+ * Trả về true nếu request này được gọi Meta. Request khác trong 50 giây
+ * phải dùng snapshot (kể cả khi đang ở process Node khác).
+ */
+async function claimAccountRead(ownerKey, accountId, force) {
+  await connectDB();
+  const now = new Date();
+  if (force) {
+    await CampSettings.updateOne(
+      { ownerKey },
+      { $set: { [`metaReads.${accountId}`]: now }, $setOnInsert: { ownerKey } },
+      { upsert: true, strict: false }
+    );
+    return true;
+  }
+
+  const cutoff = new Date(Date.now() - ADSETS_CACHE_TTL_MS);
+  const claimed = await CampSettings.updateOne(
+    {
+      ownerKey,
+      $or: [
+        { [`metaReads.${accountId}`]: { $exists: false } },
+        { [`metaReads.${accountId}`]: null },
+        { [`metaReads.${accountId}`]: { $lt: cutoff } },
+      ],
+    },
+    { $set: { [`metaReads.${accountId}`]: now } },
+    { strict: false }
+  );
+  if (claimed.modifiedCount > 0) return true;
+
+  const exists = await CampSettings.exists({ ownerKey });
+  if (!exists) {
+    try {
+      await CampSettings.create({
+        ownerKey,
+        metaReads: { [accountId]: now },
+      });
+      return true;
+    } catch (e) {
+      if (e?.code !== 11000) throw e;
+    }
+  }
+  return false;
+}
+
+async function releaseAccountRead(ownerKey, accountId) {
+  await CampSettings.updateOne(
+    { ownerKey },
+    { $unset: { [`metaReads.${accountId}`]: "" } },
+    { strict: false }
+  );
+}
+
+/**
+ * Đọc adset cho danh sách tài khoản.
+ * Cùng một tài khoản chỉ chạm Graph một lần mỗi 50 giây, dù /adsets, /check,
+ * cron và tab khác cùng chạy.
+ */
+export async function getSharedAdItems(ownerKey, ids, token, options = {}) {
+  const type = options.type || "adsets";
+  const force = !!options.force;
+  if (type !== "adsets") return fetchAdItems(ids, token, type, options);
+
+  const clean = [...new Set((ids || []).map(cleanAccountId).filter(Boolean))];
+  if (!clean.length) return [];
+
+  const out = new Map();
+  if (force) {
+    for (const id of clean) invalidateAccount(type, id);
+  } else {
+    for (const id of clean) {
+      const hit = getCachedAdsets(type, id);
+      if (hit) out.set(id, hit);
+    }
+  }
+
+  let missing = clean.filter((id) => !out.has(id));
+  if (!missing.length) return clean.map((id) => out.get(id));
+
+  await connectDB();
+  const doc = await CampSettings.findOne({ ownerKey })
+    .select("metaReads adsetSnapshot")
+    .lean();
+  const reads = doc?.metaReads || {};
+  const snap = doc?.adsetSnapshot || {};
+  const now = Date.now();
+
+  if (!force) {
+    const still = [];
+    for (const id of missing) {
+      const at = reads[id] ? new Date(reads[id]).getTime() : 0;
+      const entry = snap[id];
+      if (entry && !entry.error && at && now - at < ADSETS_CACHE_TTL_MS) {
+        setCachedAdsets(type, id, entry);
+        out.set(id, entry);
+      } else {
+        still.push(id);
+      }
+    }
+    missing = still;
+  }
+
+  if (!missing.length) return clean.map((id) => out.get(id));
+
+  const claimed = [];
+  for (const id of missing) {
+    if (await claimAccountRead(ownerKey, id, force)) claimed.push(id);
+  }
+
+  if (claimed.length) {
+    let fetched = [];
+    try {
+      fetched = await fetchAdItems(claimed, token, type, { bypassCache: true });
+    } catch (e) {
+      await Promise.all(claimed.map((id) => releaseAccountRead(ownerKey, id)));
+      throw e;
+    }
+    const ok = new Set();
+    for (const entry of fetched) {
+      if (!entry?.accountId) continue;
+      if (entry.error) {
+        out.set(entry.accountId, entry);
+        continue;
+      }
+      ok.add(entry.accountId);
+      entry.fetchedAt = Date.now();
+      out.set(entry.accountId, entry);
+      await CampSettings.updateOne(
+        { ownerKey },
+        {
+          $set: {
+            [`adsetSnapshot.${entry.accountId}`]: entry,
+            [`metaReads.${entry.accountId}`]: new Date(),
+          },
+          $setOnInsert: { ownerKey },
+        },
+        { upsert: true, strict: false }
+      );
+    }
+    for (const id of claimed) {
+      if (!ok.has(id)) await releaseAccountRead(ownerKey, id);
+    }
+  }
+
+  const waiting = missing.filter((id) => !out.has(id));
+  for (let attempt = 0; attempt < 8 && waiting.some((id) => !out.has(id)); attempt++) {
+    await sleep(400);
+    const again = await CampSettings.findOne({ ownerKey })
+      .select("adsetSnapshot")
+      .lean();
+    const bag = again?.adsetSnapshot || {};
+    for (const id of waiting) {
+      const entry = bag[id];
+      if (entry && !entry.error && entry.fetchedAt && Date.now() - entry.fetchedAt < 15_000 && !out.has(id)) {
+        setCachedAdsets(type, id, entry);
+        out.set(id, entry);
+      }
+    }
+  }
+
+  return clean.map((id) => out.get(id)).filter(Boolean);
+}
+
+/** Xoá cache sau khi bật/tắt nhóm để lần đọc sau lấy trạng thái mới. */
+export async function invalidateAccountSnapshot(ownerKey, accountId) {
+  const id = cleanAccountId(accountId);
+  invalidateAccount("adsets", id);
+  if (!ownerKey || !id) return;
+  await connectDB();
+  await CampSettings.updateOne(
+    { ownerKey },
+    { $unset: { [`metaReads.${id}`]: "", [`adsetSnapshot.${id}`]: "" } },
+    { strict: false }
+  );
+}
+
+/* ------------------------------------------------------------------ *
+ *  Lấy chỉ số hàng loạt cho các nhóm đang giám sát (1 request / tài khoản)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Chuẩn hoá 1 node adsets từ Graph API về shape dùng chung.
+ * (tương thích với shape đã lưu trong cache của fetchAdItems)
+ */
+function toAdsetView(node) {
+  if (!node) return null;
+  const metrics = node.metrics || extractMetrics(node);
+  return {
+    name: node.name || "",
+    // cache dùng camelCase, Graph API dùng snake_case -> hỗ trợ cả 2
+    effective_status:
+      node.effective_status || node.effectiveStatus || node.status || "",
+    optimization_goal:
+      node.optimization_goal || node.optimizationGoal || "",
+    campaign: {
+      id: node.campaign?.id || node.campaignId || "",
+      name: node.campaign?.name || node.campaignName || "",
+    },
+    metrics,
+    insights: {
+      data: [
+        {
+          spend: metrics.spend,
+          impressions: metrics.impressions,
+          reach: metrics.reach,
+          cpm: metrics.cpm,
+          clicks: metrics.clicks,
+          inline_link_clicks: metrics.inlineLinkClicks,
+          actions: metrics.conversations
+            ? [
+                {
+                  action_type: "messaging_conversation_started",
+                  value: metrics.conversations,
+                },
+              ]
+            : [],
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * Chỉ số nhóm đang giám sát, lấy từ snapshot dùng chung.
+ * Không gọi Graph lần thứ hai và không gọi riêng từng nhóm.
+ */
+async function fetchMonitoredAdsets(monitored, tokenOrFn, ownerKey) {
+  const tokenFor =
+    typeof tokenOrFn === "function" ? tokenOrFn : () => tokenOrFn || "";
+  const map = new Map();
+  const byToken = new Map();
+
+  for (const m of monitored) {
+    const acc = cleanAccountId(m.accountId);
+    if (!acc) continue;
+    const token = tokenFor(acc);
+    if (!token) continue;
+    if (!byToken.has(token)) byToken.set(token, []);
+    byToken.get(token).push(acc);
+  }
+
+  // Đi qua snapshot dùng chung. Không gọi Graph nếu lượt quét kia vừa tải.
+  for (const [token, accIds] of byToken) {
+    try {
+      await getSharedAdItems(ownerKey, accIds, token);
+    } catch {
+      /* account lỗi không chặn các account còn lại */
+    }
+  }
+
+  for (const m of monitored) {
+    const adsetId = String(m.adsetId || "");
+    if (!adsetId) continue;
+    const acc = cleanAccountId(m.accountId);
+    if (!acc) continue;
+    const cached = getAdsetFromCache("adsets", acc, adsetId);
+    if (cached) {
+      map.set(adsetId, toAdsetView(cached));
+      continue;
+    }
+    const account = getCachedAdsets("adsets", acc);
+    // Danh sách ACTIVE đã có mà không thấy nhóm này: nhóm không còn chạy.
+    // Không gọi Graph riêng từng nhóm (đây là nguồn vượt rate limit).
+    if (account && !account.error) {
+      map.set(
+        adsetId,
+        toAdsetView({
+          name: m.name || adsetId,
+          effectiveStatus: "PAUSED",
+          campaignId: m.campaignId || "",
+          campaignName: m.campaignName || "",
+          metrics: {
+            spend: 0,
+            impressions: 0,
+            reach: 0,
+            cpm: 0,
+            clicks: 0,
+            inlineLinkClicks: 0,
+            conversations: 0,
+            results: 0,
+          },
+        })
+      );
+    }
+  }
+
+  return map;
+}
+
+/** Gọi riêng 1 nhóm (fallback khi không lấy được theo batch/cache). */
+async function fetchAdsetById(adsetId, token) {
+  const url = new URL(`${GRAPH_BASE}/${adsetId}`);
+  url.searchParams.set(
+    "fields",
+    "name,status,effective_status,optimization_goal,campaign{id,name},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
+  );
+  url.searchParams.set("access_token", token);
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  const adset = await res.json();
+  if (adset?.error) throw new Error(adset.error.message);
+  return adset;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Tự động tắt + nâng ngưỡng cho 1 nhân viên
+ * ------------------------------------------------------------------ */
+export async function autoPauseEmployee(settings) {
+  const actions = [];
+  const monitored = settings.monitored || [];
+  let tokenMap = new Map();
+  try {
+    tokenMap = await accountTokenMap(settings.ownerKey);
+  } catch {
+    tokenMap = new Map();
+  }
+  const tokenFor = (accountId) => {
+    const id = String(accountId || "").replace(/^act_/i, "");
+    return tokenMap.get(id) || settings.token || "";
+  };
+  if (!settings.token && tokenMap.size === 0) return { actions, monitored };
+  if (!monitored.length) {
+    await warnLowBalances(settings, new Map(), tokenFor);
+    return { actions, monitored };
+  }
+
+  const useCpl = settings.useCpl;
+  const useCpc = settings.useCpc;
+  const pauseCampaignToo = settings.pauseCampaignToo;
+
+  const stillMonitored = [];
+  const nextResults = {};
+  const live = new Map();
+
+  // Tải sẵn chỉ số của TẤT CẢ nhóm đang giám sát (1 request / tài khoản)
+  let bulkAdsets = new Map();
+  try {
+    bulkAdsets = await fetchMonitoredAdsets(monitored, tokenFor, settings.ownerKey);
+  } catch {
+    bulkAdsets = new Map();
+  }
+
+  for (const m of monitored) {
+    const adsetId = String(m.adsetId || "");
+    if (!adsetId) continue;
+
+    const limitSpend = toNumber(m.maxSpend) > 0 ? toNumber(m.maxSpend) : settings.maxSpend;
+    const limitPrice = toNumber(m.maxPrice) > 0 ? toNumber(m.maxPrice) : settings.maxPrice;
+    const limitCpm = toNumber(m.maxCpm) > 0 ? toNumber(m.maxCpm) : settings.maxCpm;
+
+    let adset;
+    try {
+      adset = bulkAdsets.get(adsetId);
+      if (!adset) adset = await fetchAdsetById(adsetId, tokenFor(m.accountId));
+    } catch (err) {
+      const msg = err?.message || "Lỗi mạng";
+      // Nhóm đã bị xoá / không còn tồn tại -> bỏ khỏi danh sách giám sát
+      // để không spam log mỗi lần quét.
+      const notFound =
+        /does not exist/i.test(msg) ||
+        /\(#100\)/.test(msg) ||
+        /Unsupported get request/i.test(msg);
+      actions.push({
+        employeeName: settings.employeeName,
+        adsetId,
+        name: m.name,
+        type: notFound ? "removed" : "error",
+        message: notFound
+          ? `Nhóm "${m.name || adsetId}" không còn tồn tại — đã bỏ khỏi danh sách giám sát`
+          : msg,
+      });
+      if (!notFound) stillMonitored.push(m);
+      continue;
+    }
+
+    const metrics = extractMetrics(adset);
+    const result = pickResult(metrics, useCpl, useCpc, adset.optimization_goal);
+    const price = result.count > 0 ? Math.round(metrics.spend / result.count) : 0;
+    const cpc =
+      metrics.inlineLinkClicks > 0
+        ? Math.round(metrics.spend / metrics.inlineLinkClicks)
+        : 0;
+
+    /* ---- Tự nâng ngưỡng tiêu: maxSpend mới = maxSpend cũ + maxPrice × số KQ tăng ---- */
+    const prev = settings.prevResults?.[adsetId];
+    let currentMaxSpend = limitSpend;
+    nextResults[adsetId] = result.count;
+
+    if (prev !== undefined && result.count > prev) {
+      const diff = result.count - prev;
+      currentMaxSpend = limitSpend + limitPrice * diff;
+      actions.push({
+        employeeName: settings.employeeName,
+        adsetId,
+        name: adset.name || m.name,
+        campaignName: adset.campaign?.name,
+        type: "raise",
+        message: `Nâng ngưỡng tiêu ${fmtVnd(limitSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${diff} KQ, ${result.label})`,
+      });
+      await CampLog.create({
+        ownerKey: settings.ownerKey,
+        employeeName: settings.employeeName,
+        type: "raise_threshold",
+        adsetId,
+        adsetName: adset.name || m.name,
+        campaignName: adset.campaign?.name || "",
+        accountId: m.accountId || "",
+        message: actions[actions.length - 1].message,
+      });
+
+      // Gửi cảnh báo Telegram cho nhân viên (nếu có cấu hình)
+      try {
+        const tk = await accountLabel(tokenFor(m.accountId), m.accountId);
+        await notifyTelegram(
+          settings,
+          `🚀 <b>NÂNG NGƯỠNG TỰ ĐỘNG (${result.label})</b> 🚀\n- TK: ${tk}\n- Nhóm: ${adset.name || m.name}\n- Số KQ mới: ${result.count} (+${diff})\n- Ngưỡng tiêu cũ: ${fmtVnd(limitSpend)}đ\n- Ngưỡng tiêu MỚI: <b>${fmtVnd(currentMaxSpend)}đ</b>`
+        );
+      } catch {
+        /* bỏ qua lỗi Telegram */
+      }
+    }
+
+    /* ---- Điều kiện tắt: tiêu > X VÀ giá > Y VÀ CPM > Z ---- */
+    const priceBreached = result.count === 0 || price > limitPrice;
+    const cpcBreached = useCpc
+      ? metrics.inlineLinkClicks === 0 || cpc > limitPrice
+      : priceBreached;
+
+    if (
+      metrics.spend > currentMaxSpend &&
+      (useCpc ? cpcBreached : priceBreached) &&
+      metrics.cpm > limitCpm
+    ) {
+      const reason = useCpc
+        ? metrics.inlineLinkClicks === 0
+          ? "Không có click link"
+          : `CPC ${fmtVnd(cpc)}đ > ${fmtVnd(limitPrice)}đ`
+        : result.count === 0
+          ? "Không có kết quả (hội thoại/click)"
+          : `Giá ${fmtVnd(price)}đ > ${fmtVnd(limitPrice)}đ`;
+
+      try {
+        const pauseRes = await setAdsetStatus(
+          adsetId,
+          tokenFor(m.accountId),
+          "PAUSED",
+          m.accountId
+        );
+        if (pauseRes?.success) {
+          let campaignPaused = false;
+          if (pauseCampaignToo && adset.campaign?.id) {
+            try {
+              await pauseCampaign(
+                adset.campaign.id,
+                tokenFor(m.accountId),
+                m.accountId
+              );
+              campaignPaused = true;
+            } catch {
+              campaignPaused = false;
+            }
+          }
+          actions.push({
+            employeeName: settings.employeeName,
+            adsetId,
+            name: adset.name || m.name,
+            campaignName: adset.campaign?.name,
+            type: "pause",
+            spend: metrics.spend,
+            price,
+            cpm: metrics.cpm,
+            result: result.count,
+            resultLabel: result.label,
+            reason,
+            campaignPaused,
+            message: `ĐÃ TẮT nhóm "${adset.name || m.name}"${
+              campaignPaused ? ` + chiến dịch "${adset.campaign?.name}"` : ""
+            } — ${reason}`,
+          });
+          await CampLog.create({
+            ownerKey: settings.ownerKey,
+            employeeName: settings.employeeName,
+            type: "auto_pause",
+            adsetId,
+            adsetName: adset.name || m.name,
+            campaignName: adset.campaign?.name || "",
+            accountId: m.accountId || "",
+            message: actions[actions.length - 1].message,
+            meta: { spend: metrics.spend, price, cpm: metrics.cpm, reason },
+          });
+          await CampDailyStat.updateOne(
+            { ownerKey: settings.ownerKey, date: todayKey(), adsetId },
+            { $set: { endedAt: new Date(), status: "PAUSED" } }
+          );
+
+          // Gửi cảnh báo Telegram cho nhân viên (nếu có cấu hình)
+          try {
+            const priceLabel = useCpc ? "CPC" : useCpl ? "CPL" : "CPR";
+            const priceDisplay = useCpc
+              ? `${fmtVnd(cpc)}đ`
+              : `${fmtVnd(price)}đ`;
+            const tk = await accountLabel(tokenFor(m.accountId), m.accountId);
+            const campLine = campaignPaused
+              ? `\n- Đã tắt luôn chiến dịch: ${adset.campaign?.name || adset.campaign?.id}`
+              : "";
+            await notifyTelegram(
+              settings,
+              `✂️ <b>TỰ ĐỘNG TẮT NHÓM (${priceLabel})</b> ✂️\n- TK: ${tk}\n- Nhóm: ${adset.name || m.name}\n- Đã tiêu: ${fmtVnd(metrics.spend)} đ\n- Click Link: ${metrics.inlineLinkClicks}\n- Hội thoại / KQ: ${result.count}\n- Giá: ${priceDisplay} (Ngưỡng ${priceLabel}: ${fmtVnd(limitPrice)} đ)\n- CPM: ${fmtVnd(metrics.cpm)} đ\n- Lý do: ${reason}${campLine}`
+            );
+          } catch {
+            /* bỏ qua lỗi Telegram */
+          }
+
+          continue; // không giám sát lại nhóm vừa tắt
+        }
+        actions.push({
+          employeeName: settings.employeeName,
+          adsetId,
+          name: adset.name || m.name,
+          type: "error",
+          message: pauseRes?.error?.message || "Không tắt được nhóm",
+        });
+      } catch (e) {
+        actions.push({
+          employeeName: settings.employeeName,
+          adsetId,
+          name: adset.name || m.name,
+          type: "error",
+          message: e?.message || "Lỗi khi tắt nhóm",
+        });
+      }
+    }
+
+    live.set(adsetId, {
+      accountId: m.accountId || "",
+      name: adset.name || m.name,
+      spend: metrics.spend,
+      cpa: price,
+      slmess: result.count,
+    });
+    stillMonitored.push({
+      ...m,
+      name: adset.name || m.name,
+      campaignName: adset.campaign?.name || m.campaignName,
+      maxSpend: currentMaxSpend,
+      maxPrice: limitPrice,
+      maxCpm: limitCpm,
+    });
+  }
+
+  // Lưu lại ngưỡng đã nâng + số KQ mới nhất
+  await CampSettings.updateOne(
+    { ownerKey: settings.ownerKey },
+    {
+      $set: {
+        monitored: stillMonitored,
+        prevResults: { ...(settings.prevResults || {}), ...nextResults },
+      },
+    }
+  );
+
+  await warnLowBalances(settings, live, tokenFor);
+
+  return { actions, monitored: stillMonitored };
+}
+
+/** Một nhân viên chỉ được quét (tắt nhóm) một lần mỗi nhịp, kể cả khi cron và tab cùng gọi. */
+async function claimPause(ownerKey, force) {
+  await connectDB();
+  const now = new Date();
+  if (force) {
+    await CampSettings.updateOne(
+      { ownerKey },
+      { $set: { lastRunAt: now }, $setOnInsert: { ownerKey } },
+      { upsert: true }
+    );
+    return true;
+  }
+  const cutoff = new Date(Date.now() - ADSETS_CACHE_TTL_MS);
+  const claimed = await CampSettings.updateOne(
+    {
+      ownerKey,
+      $or: [{ lastRunAt: null }, { lastRunAt: { $exists: false } }, { lastRunAt: { $lt: cutoff } }],
+    },
+    { $set: { lastRunAt: now } }
+  );
+  if (claimed.modifiedCount > 0) return true;
+  const exists = await CampSettings.exists({ ownerKey });
+  if (!exists) {
+    try {
+      await CampSettings.create({ ownerKey, lastRunAt: now });
+      return true;
+    } catch (e) {
+      if (e?.code !== 11000) throw e;
+    }
+  }
+  return false;
+}
+
+/**
+ * Một lượt quét: đọc nhóm (dùng chung snapshot) rồi mới xét tắt.
+ * `force` dành cho nút bấm tay, bỏ qua khoảng cách 50 giây.
+ */
+export async function scanEmployee(settings, { force = false, accountIds = [] } = {}) {
+  const wanted = [
+    ...new Set(
+      (accountIds.length
+        ? accountIds
+        : [
+            ...(settings.accounts || []).map((a) => a.id),
+            ...(settings.monitored || []).map((m) => m.accountId),
+          ]
+      )
+        .map(cleanAccountId)
+        .filter(Boolean)
+    ),
+  ];
+
+  const buckets = await bucketAccountTokens(settings.ownerKey, wanted, settings.token || "");
+  const data = [];
+  for (const bucket of buckets) {
+    const part = await getSharedAdItems(settings.ownerKey, bucket.ids, bucket.token, {
+      force,
+      type: "adsets",
+    });
+    data.push(...part);
+  }
+
+  const claimed = await claimPause(settings.ownerKey, force);
+  if (!claimed) return { actions: [], skipped: true, data };
+
+  try {
+    const { actions } = await autoPauseEmployee(settings);
+    const allItems = data.flatMap((acc) =>
+      (acc.items || [])
+        .filter((it) => it.delivering !== false)
+        .map((it) => ({
+          ...it,
+          accountId: acc.accountId,
+          accountName: acc.accountName,
+        }))
+    );
+    if (allItems.length) {
+      await recordEmployeeSamples(settings.ownerKey, settings.employeeName, allItems);
+    }
+    return { actions, skipped: false, data };
+  } catch (e) {
+    await CampSettings.updateOne(
+      { ownerKey: settings.ownerKey },
+      { $set: { lastRunAt: new Date(0) } }
+    );
+    throw e;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ *  Snapshot + báo cáo ngày (tự động khi nhân viên mở trang)
+ * ------------------------------------------------------------------ */
+export async function recordEmployeeSamples(ownerKey, employeeName, items) {
+  await connectDB();
+  const date = todayKey();
+
+  for (const it of items) {
+    const m = it.metrics || {};
+    const existing = await CampDailyStat.findOne({
+      ownerKey,
+      date,
+      adsetId: it.id,
+    });
+    const isActive = (it.effectiveStatus || "ACTIVE") === "ACTIVE";
+    await CampDailyStat.findOneAndUpdate(
+      { ownerKey, date, adsetId: it.id },
+      {
+        $set: {
+          ownerKey,
+          employeeName,
+          date,
+          accountId: it.accountId || "",
+          accountName: it.accountName || "",
+          adsetId: it.id,
+          adsetName: it.name || "",
+          campaignName: it.campaignName || "",
+          spend: m.spend || 0,
+          results: m.results || 0,
+          pricePerResult: m.results > 0 ? Math.round(m.spend / m.results) : 0,
+          cpm: m.cpm || 0,
+          cpc: m.inlineLinkClicks > 0 ? Math.round(m.spend / m.inlineLinkClicks) : 0,
+          clicks: m.inlineLinkClicks || 0,
+          status: isActive ? "ACTIVE" : "PAUSED",
+          startedAt: existing?.startedAt || new Date(),
+          endedAt: isActive ? null : existing?.endedAt || new Date(),
+        },
+        $setOnInsert: { createdAt: new Date() },
+      },
+      { upsert: true }
+    );
+  }
+}
+
+export async function syncAdsetConfigs(ownerKey, monitored) {
+  await connectDB();
+  for (const m of monitored || []) {
+    if (!m.adsetId) continue;
+    await CampAdsetConfig.findOneAndUpdate(
+      { ownerKey, adsetId: m.adsetId },
+      {
+        $set: {
+          adsetName: m.name || "",
+          accountId: m.accountId || "",
+          maxSpend: toNumber(m.maxSpend),
+          maxPrice: toNumber(m.maxPrice),
+          maxCpm: toNumber(m.maxCpm),
+          updatedAt: new Date(),
+        },
+        $setOnInsert: { ownerKey, adsetId: m.adsetId },
+      },
+      { upsert: true }
+    );
+  }
+}

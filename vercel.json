@@ -1,0 +1,8 @@
+{
+  "crons": [
+    {
+      "path": "/api/care-camp/check",
+      "schedule": "* * * * *"
+    }
+  ]
+}
