@@ -238,7 +238,11 @@ async function warnLowBalances(settings, liveByAdset, tokenFor) {
     const cached = getCachedAdsets("adsets", accountId);
     if (cached?.items?.length) {
       return cached.items
-        .filter((it) => (it.effectiveStatus || it.status || "ACTIVE") === "ACTIVE")
+        .filter(
+          (it) =>
+            (it.effectiveStatus || it.status || "ACTIVE") === "ACTIVE" &&
+            (it.metrics?.spend || 0) > 0
+        )
         .map((it) => ({
           name: it.name || it.id,
           spend: it.metrics?.spend || 0,
@@ -251,7 +255,9 @@ async function warnLowBalances(settings, liveByAdset, tokenFor) {
     }
     const out = [];
     for (const g of liveByAdset?.values?.() || []) {
-      if (String(g.accountId || "").replace(/^act_/i, "") === accountId) out.push(g);
+      if (String(g.accountId || "").replace(/^act_/i, "") !== accountId) continue;
+      if ((g.spend || 0) <= 0) continue;
+      out.push(g);
     }
     return out;
   };
@@ -300,7 +306,7 @@ async function warnLowBalances(settings, liveByAdset, tokenFor) {
                 `- SL mess: ${Math.round(g.slmess || 0).toLocaleString("vi-VN")}`
             )
             .join("\n----------------------\n")
-        : "Không có nhóm đang chạy";
+        : "Không có nhóm đang tiêu tiền";
 
       const ok = await notifyTelegram(
         settings,
@@ -308,7 +314,7 @@ async function warnLowBalances(settings, liveByAdset, tokenFor) {
           `- TK: ${accountName}\n` +
           `- ID: <code>${id}</code>\n` +
           `- Dư hiện tại: ${fmtVnd(Math.round(remaining))} đ\n\n` +
-          `📊 <b>Nhóm đang chạy:</b>\n${groupText}`
+          `📊 <b>Nhóm đang tiêu tiền:</b>\n${groupText}`
       );
       if (ok) lowBalCache.set(cacheKey, Date.now());
     } catch {
