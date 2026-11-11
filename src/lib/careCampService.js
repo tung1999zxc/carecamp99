@@ -7,7 +7,13 @@ import {
   CareCampEmployee,
   User,
 } from "./models";
-import { fetchAdsets, setAdsetStatus, pauseCampaign, GRAPH_BASE } from "./meta";
+import {
+  fetchAdsets,
+  setAdsetStatus,
+  setCampaignStatus,
+  pauseCampaign,
+  GRAPH_BASE,
+} from "./meta";
 import { accountTokenMap, bucketAccountTokens, ensureLegacyToken } from "./adAccountAdmin";
 import {
   ADSETS_CACHE_TTL_MS,
@@ -73,6 +79,7 @@ export async function getEmployeeSettings(ownerKey) {
     pauseCampaignToo: !!s?.pauseCampaignToo,
     running: !!s?.isRunning,
     monitored: Array.isArray(s?.monitored) ? s.monitored : [],
+    autoPaused: Array.isArray(s?.autoPaused) ? s.autoPaused : [],
     prevResults: s?.prevResults || {},
     lastRunAt: s?.lastRunAt || null,
   };
@@ -357,6 +364,36 @@ export function pickResult(metrics, useCpl, useCpc, optimizationGoal = "") {
   if (optimizationGoal === "LINK_CLICKS" && metrics.inlineLinkClicks > 0)
     return { count: metrics.inlineLinkClicks, type: "cpc", label: "CPC (Click Link)" };
   return { count: 0, type: "cpr", label: "Hội thoại" };
+}
+
+/**
+ * Đánh giá nhóm có vượt ngưỡng hay không.
+ * Dùng chung cho cả "tắt" và "bật lại" để 2 chiều luôn khớp nhau.
+ */
+export function evaluateThresholds(metrics, limits, opts = {}) {
+  const { useCpl = false, useCpc = false, optimizationGoal = "" } = opts;
+  const limitSpend = toNumber(limits.maxSpend);
+  const limitPrice = toNumber(limits.maxPrice);
+  const limitCpm = toNumber(limits.maxCpm);
+
+  const result = pickResult(metrics, useCpl, useCpc, optimizationGoal);
+  const price = result.count > 0 ? Math.round(metrics.spend / result.count) : 0;
+  const cpc =
+    metrics.inlineLinkClicks > 0
+      ? Math.round(metrics.spend / metrics.inlineLinkClicks)
+      : 0;
+
+  const priceBreached = result.count === 0 || price > limitPrice;
+  const cpcBreached = useCpc
+    ? metrics.inlineLinkClicks === 0 || cpc > limitPrice
+    : priceBreached;
+
+  const breached =
+    metrics.spend > limitSpend &&
+    (useCpc ? cpcBreached : priceBreached) &&
+    metrics.cpm > limitCpm;
+
+  return { result, price, cpc, breached, limitSpend, limitPrice, limitCpm };
 }
 
 /* ------------------------------------------------------------------ *
@@ -804,6 +841,407 @@ async function fetchAdsetById(adsetId, token) {
   return adset;
 }
 
+/**
+ * Lấy chỉ số của các nhóm đã bị TẮT (PAUSED) theo batch.
+ *
+ * fetchAdItems chỉ lấy nhóm ACTIVE, còn nhóm đã tắt tự động không nằm trong
+ * danh sách đó. Gọi Graph riêng từng nhóm sẽ rất nhanh chạm rate limit,
+ * nên ở đây 1 request / tài khoản, lấy TẤT CẢ nhóm (kể cả PAUSED) rồi lọc.
+ *
+ * Kết quả được cache trong memory (TTL mặc định 5 phút) vì cron quét mỗi
+ * phút — không thể gọi Graph liên tục. `force` (bấm tay) sẽ bỏ qua cache.
+ */
+const PAUSED_CACHE_TTL_MS = 5 * 60 * 1000;
+const pausedCache =
+  globalThis.__ccPausedCache || (globalThis.__ccPausedCache = new Map());
+
+async function fetchPausedAdsets(pausedList, tokenFor, { force = false } = {}) {
+  const byAccount = new Map();
+  for (const p of pausedList) {
+    const acc = cleanAccountId(p.accountId);
+    if (!acc) continue;
+    if (!byAccount.has(acc)) byAccount.set(acc, []);
+    byAccount.get(acc).push(String(p.adsetId));
+  }
+
+  const map = new Map();
+  for (const [acc, ids] of byAccount) {
+    const token = tokenFor(acc);
+    if (!token) continue;
+    const wanted = new Set(ids);
+
+    // Cache theo tài khoản: dùng lại kết quả lần gần nhất nếu còn hạn.
+    const cached = pausedCache.get(acc);
+    if (!force && cached && Date.now() - cached.at < PAUSED_CACHE_TTL_MS) {
+      for (const [id, view] of cached.map) {
+        if (wanted.has(id)) map.set(id, view);
+      }
+      continue;
+    }
+
+    const found = new Map();
+    try {
+      const url = new URL(`${GRAPH_BASE}/act_${acc}/adsets`);
+      url.searchParams.set(
+        "fields",
+        "id,name,status,effective_status,optimization_goal,campaign{id,name},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
+      );
+      url.searchParams.set("limit", "500");
+      url.searchParams.set("access_token", token);
+      const res = await fetch(url.toString(), { cache: "no-store" });
+      const data = await res.json();
+      if (data?.error) continue;
+      for (const node of data.data || []) {
+        const view = toAdsetView(node);
+        found.set(String(node.id), view);
+        if (wanted.has(String(node.id))) map.set(String(node.id), view);
+      }
+      pausedCache.set(acc, { at: Date.now(), map: found });
+    } catch {
+      /* tài khoản lỗi không chặn các tài khoản khác */
+    }
+  }
+  return map;
+}
+
+/** Thêm / cập nhật 1 nhóm vào danh sách "đã tắt tự động". */
+function upsertAutoPaused(list, entry) {
+  const id = String(entry.adsetId || "");
+  const idx = list.findIndex((p) => String(p.adsetId) === id);
+  if (idx >= 0) list[idx] = { ...list[idx], ...entry };
+  else list.push(entry);
+  return list;
+}
+
+/**
+ * Quét các nhóm đã bị tắt tự động.
+ *
+ * Facebook cập nhật chỉ số chậm hơn bình thường nên nhiều khi nhóm bị tắt
+ * sớm khi chưa thực sự vượt ngưỡng. Lần quét sau, nếu chỉ số đã cập nhật
+ * và nhóm KHÔNG còn vượt ngưỡng -> bật lại nhóm.
+ */
+export async function autoResumeEmployee(settings, { force = false } = {}) {
+  const actions = [];
+  // Đọc danh sách MỚI NHẤT từ DB vì autoPauseEmployee có thể vừa thêm
+  // nhóm mới bị tắt trong cùng lượt quét.
+  await connectDB();
+  const doc = await CampSettings.findOne({ ownerKey: settings.ownerKey })
+    .select("autoPaused prevResults")
+    .lean();
+  const paused = Array.isArray(doc?.autoPaused)
+    ? doc.autoPaused.map((p) => ({ ...p }))
+    : [];
+  if (!paused.length) return { actions, autoPaused: paused };
+  // Số KQ lần quét trước (dùng để nâng ngưỡng khi bật lại).
+  const prevResults = doc?.prevResults || settings.prevResults || {};
+
+  let tokenMap = new Map();
+  try {
+    tokenMap = await accountTokenMap(settings.ownerKey);
+  } catch {
+    tokenMap = new Map();
+  }
+  const tokenFor = (accountId) => {
+    const id = String(accountId || "").replace(/^act_/i, "");
+    return tokenMap.get(id) || settings.token || "";
+  };
+  if (!settings.token && tokenMap.size === 0) return { actions, autoPaused: paused };
+
+  const useCpl = settings.useCpl;
+  const useCpc = settings.useCpc;
+
+  // Lấy chỉ số mới nhất của các nhóm đã tắt (batch 1 request / tài khoản).
+  const accounts = [
+    ...new Set(paused.map((p) => cleanAccountId(p.accountId)).filter(Boolean)),
+  ];
+  for (const acc of accounts) {
+    try {
+      await getSharedAdItems(settings.ownerKey, [acc], tokenFor(acc), {
+        force: false,
+        type: "adsets",
+      });
+    } catch {
+      /* tài khoản lỗi không chặn các tài khoản khác */
+    }
+  }
+
+  // Batch đọc cả nhóm đang PAUSED (snapshot ACTIVE không có nhóm đã tắt).
+  let bulk = new Map();
+  try {
+    bulk = await fetchPausedAdsets(paused, tokenFor, { force });
+  } catch {
+    bulk = new Map();
+  }
+
+  const remaining = [];
+
+  for (const p of paused) {
+    const adsetId = String(p.adsetId || "");
+    if (!adsetId) continue;
+
+    let adset = null;
+    try {
+      adset = bulk.get(adsetId) || null;
+      if (!adset) {
+        const acc = cleanAccountId(p.accountId);
+        const cached = acc ? getAdsetFromCache("adsets", acc, adsetId) : null;
+        adset = cached ? toAdsetView(cached) : null;
+      }
+      if (!adset) adset = await fetchAdsetById(adsetId, tokenFor(p.accountId));
+    } catch (err) {
+      const msg = err?.message || "Lỗi mạng";
+      const notFound =
+        /does not exist/i.test(msg) ||
+        /\(#100\)/.test(msg) ||
+        /Unsupported get request/i.test(msg);
+      if (notFound) {
+        // Nhóm không còn tồn tại -> bỏ khỏi danh sách, không cần bật lại.
+        actions.push({
+          employeeName: settings.employeeName,
+          adsetId,
+          name: p.name,
+          type: "removed",
+          message: `Nhóm "${p.name || adsetId}" không còn tồn tại — đã xoá khỏi danh sách tắt tự động`,
+        });
+        continue;
+      }
+      // Lỗi mạng / token -> giữ nguyên nhóm để thử lại lượt sau.
+      remaining.push(p);
+      continue;
+    }
+
+    const metrics = extractMetrics(adset);
+    const limits = {
+      maxSpend:
+        toNumber(p.maxSpend) > 0 ? toNumber(p.maxSpend) : settings.maxSpend,
+      maxPrice:
+        toNumber(p.maxPrice) > 0 ? toNumber(p.maxPrice) : settings.maxPrice,
+      maxCpm: toNumber(p.maxCpm) > 0 ? toNumber(p.maxCpm) : settings.maxCpm,
+    };
+
+    /* ---- Tự nâng ngưỡng tiêu giống lúc nhóm còn chạy ----
+     * maxSpend mới = maxSpend cũ + maxPrice × (số KQ mới − số KQ lúc vừa tắt)
+     *
+     * Mốc so sánh là số KQ tại thời điểm nhóm bị tắt (lưu trong `p.result`),
+     * nên nhóm bật lại được nâng ngưỡng đúng như lúc nó còn đang chạy.
+     */
+    let currentMaxSpend = limits.maxSpend;
+    let raiseDiff = 0;
+    // Số KQ hiện tại (tính trước để so sánh với mốc lúc tắt).
+    const currentResult = pickResult(
+      metrics,
+      useCpl,
+      useCpc,
+      adset.optimization_goal
+    );
+    const baseline =
+      p.result !== undefined && p.result !== null
+        ? Number(p.result)
+        : prevResults[adsetId] !== undefined &&
+            prevResults[adsetId] !== null
+          ? Number(prevResults[adsetId])
+          : null;
+    if (baseline !== null && currentResult.count > baseline) {
+      raiseDiff = currentResult.count - baseline;
+      currentMaxSpend = limits.maxSpend + limits.maxPrice * raiseDiff;
+    }
+
+    const { result, price, cpc, breached } = evaluateThresholds(
+      metrics,
+      { ...limits, maxSpend: currentMaxSpend },
+      {
+        useCpl,
+        useCpc,
+        optimizationGoal: adset.optimization_goal || "",
+      }
+    );
+
+    // Vẫn còn vượt ngưỡng -> giữ nguyên trạng thái tắt.
+    if (breached) {
+      remaining.push({
+        ...p,
+        lastSpend: metrics.spend,
+        lastPrice: price,
+        lastCpm: metrics.cpm,
+        lastCheckedAt: new Date().toISOString(),
+      });
+      continue;
+    }
+
+    // Đã trở lại trong ngưỡng -> bật lại.
+    try {
+      const res = await setAdsetStatus(
+        adsetId,
+        tokenFor(p.accountId),
+        "ACTIVE",
+        p.accountId
+      );
+      if (!res?.success) {
+        remaining.push(p);
+        actions.push({
+          employeeName: settings.employeeName,
+          adsetId,
+          name: p.name,
+          type: "error",
+          message: res?.error?.message || "Không bật lại được nhóm",
+        });
+        continue;
+      }
+
+      const label = useCpc ? "CPC" : useCpl ? "CPL" : "CPR";
+      const priceDisplay = useCpc ? `${fmtVnd(cpc)}đ` : `${fmtVnd(price)}đ`;
+      const raiseLine =
+        raiseDiff > 0
+          ? ` — nâng ngưỡng tiêu ${fmtVnd(limits.maxSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${raiseDiff} KQ, ${result.label})`
+          : "";
+      actions.push({
+        employeeName: settings.employeeName,
+        adsetId,
+        name: adset.name || p.name,
+        campaignName: adset.campaign?.name,
+        type: "resume",
+        spend: metrics.spend,
+        price,
+        cpm: metrics.cpm,
+        result: result.count,
+        resultLabel: result.label,
+        message: `ĐÃ BẬT LẠI nhóm "${adset.name || p.name}" — chỉ số đã cập nhật và không còn vượt ngưỡng (${label}: ${priceDisplay}, CPM: ${fmtVnd(metrics.cpm)}đ)${raiseLine}`,
+      });
+      await CampLog.create({
+        ownerKey: settings.ownerKey,
+        employeeName: settings.employeeName,
+        type: "auto_enable",
+        adsetId,
+        adsetName: adset.name || p.name,
+        campaignName: adset.campaign?.name || "",
+        accountId: p.accountId || "",
+        message: actions[actions.length - 1].message,
+        meta: {
+          spend: metrics.spend,
+          price,
+          cpm: metrics.cpm,
+          raised: raiseDiff,
+          maxSpend: currentMaxSpend,
+        },
+      });
+      await CampDailyStat.updateOne(
+        { ownerKey: settings.ownerKey, date: todayKey(), adsetId },
+        { $set: { endedAt: null, status: "ACTIVE" } }
+      );
+
+      // Ghi log nâng ngưỡng riêng (giống lúc nhóm còn chạy) để tra cứu.
+      if (raiseDiff > 0) {
+        try {
+          await CampLog.create({
+            ownerKey: settings.ownerKey,
+            employeeName: settings.employeeName,
+            type: "raise_threshold",
+            adsetId,
+            adsetName: adset.name || p.name,
+            campaignName: adset.campaign?.name || "",
+            accountId: p.accountId || "",
+            message: `Nâng ngưỡng tiêu ${fmtVnd(limits.maxSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${raiseDiff} KQ, ${result.label})`,
+          });
+        } catch (e) {
+          console.error("Lỗi ghi log nâng ngưỡng khi bật lại:", e);
+        }
+      }
+
+      // Nếu lúc tắt cả chiến dịch cũng bị tắt -> bật lại chiến dịch.
+      if (p.campaignPaused && adset.campaign?.id) {
+        try {
+          await setCampaignStatus(
+            adset.campaign.id,
+            tokenFor(p.accountId),
+            "ACTIVE",
+            p.accountId
+          );
+        } catch {
+          /* bỏ qua lỗi bật lại chiến dịch */
+        }
+      }
+
+      // Nhóm đã bật lại -> đưa lại vào danh sách giám sát để tiếp tục theo dõi.
+      // Ngưỡng lưu vào là ngưỡng ĐÃ NÂNG (currentMaxSpend) và số KQ mới nhất,
+      // để lần quét sau tính tiếp từ mốc mới — y hệt lúc nhóm chưa bị tắt.
+      try {
+        const cur = await CampSettings.findOne({ ownerKey: settings.ownerKey })
+          .select("monitored")
+          .lean();
+        const list = Array.isArray(cur?.monitored) ? cur.monitored : [];
+        const exists = list.some((m) => String(m.adsetId) === adsetId);
+        const nextMonitored = exists
+          ? list.map((m) =>
+              String(m.adsetId) === adsetId
+                ? {
+                    ...m,
+                    name: adset.name || m.name || "",
+                    campaignName: adset.campaign?.name || m.campaignName,
+                    maxSpend: currentMaxSpend,
+                    maxPrice: limits.maxPrice,
+                    maxCpm: limits.maxCpm,
+                  }
+                : m,
+            )
+          : [
+              ...list,
+              {
+                adsetId,
+                accountId: p.accountId || "",
+                accountName: p.accountName || "",
+                name: adset.name || p.name || "",
+                campaignName: adset.campaign?.name || p.campaignName || "",
+                campaignId: adset.campaign?.id || p.campaignId || "",
+                maxSpend: currentMaxSpend,
+                maxPrice: limits.maxPrice,
+                maxCpm: limits.maxCpm,
+              },
+            ];
+        await CampSettings.updateOne(
+          { ownerKey: settings.ownerKey },
+          {
+            $set: {
+              monitored: nextMonitored,
+              // Số KQ mới nhất -> lần quét sau nâng tiếp từ đây.
+              prevResults: { ...prevResults, [adsetId]: result.count },
+            },
+          }
+        );
+      } catch (e) {
+        console.error("Lỗi đưa nhóm đã bật lại vào danh sách giám sát:", e);
+      }
+
+      try {
+        const tk = await accountLabel(tokenFor(p.accountId), p.accountId);
+        await notifyTelegram(
+          settings,
+          `♻️ <b>TỰ ĐỘNG BẬT LẠI NHÓM</b> ♻️\n- TK: ${tk}\n- Nhóm: ${adset.name || p.name}\n- Đã tiêu: ${fmtVnd(metrics.spend)} đ\n- ${label}: ${priceDisplay} (Ngưỡng: ${fmtVnd(limits.maxPrice)} đ)\n- CPM: ${fmtVnd(metrics.cpm)} đ\n- Ngưỡng tiêu: ${fmtVnd(limits.maxSpend)} đ → <b>${fmtVnd(currentMaxSpend)} đ</b>${
+            raiseDiff > 0 ? ` (+${raiseDiff} KQ)` : ""
+          }\n- Lý do: Chỉ số Facebook đã cập nhật, nhóm không còn vượt ngưỡng`
+        );
+      } catch {
+        /* bỏ qua lỗi Telegram */
+      }
+    } catch (e) {
+      remaining.push(p);
+      actions.push({
+        employeeName: settings.employeeName,
+        adsetId,
+        name: p.name,
+        type: "error",
+        message: e?.message || "Lỗi khi bật lại nhóm",
+      });
+    }
+  }
+
+  await CampSettings.updateOne(
+    { ownerKey: settings.ownerKey },
+    { $set: { autoPaused: remaining } }
+  );
+
+  return { actions, autoPaused: remaining };
+}
+
 /* ------------------------------------------------------------------ *
  *  Tự động tắt + nâng ngưỡng cho 1 nhân viên
  * ------------------------------------------------------------------ */
@@ -833,6 +1271,23 @@ export async function autoPauseEmployee(settings) {
   const stillMonitored = [];
   const nextResults = {};
   const live = new Map();
+  // Nhóm đã bị tắt tự động -> giữ lại để quét bật lại khi FB cập nhật chỉ số.
+  // Đọc từ DB để không mất các nhóm đã lưu từ lượt quét trước.
+  let autoPaused = [];
+  let basePrevResults = settings.prevResults || {};
+  try {
+    await connectDB();
+    const doc = await CampSettings.findOne({ ownerKey: settings.ownerKey })
+      .select("autoPaused prevResults")
+      .lean();
+    autoPaused = Array.isArray(doc?.autoPaused)
+      ? doc.autoPaused.map((p) => ({ ...p }))
+      : [];
+    // Đọc số KQ lần trước từ DB để không ghi đè bản cập nhật mới nhất.
+    if (doc?.prevResults) basePrevResults = doc.prevResults;
+  } catch {
+    autoPaused = [];
+  }
 
   // Tải sẵn chỉ số của TẤT CẢ nhóm đang giám sát (1 request / tài khoản)
   let bulkAdsets = new Map();
@@ -884,7 +1339,7 @@ export async function autoPauseEmployee(settings) {
         : 0;
 
     /* ---- Tự nâng ngưỡng tiêu: maxSpend mới = maxSpend cũ + maxPrice × số KQ tăng ---- */
-    const prev = settings.prevResults?.[adsetId];
+    const prev = basePrevResults?.[adsetId];
     let currentMaxSpend = limitSpend;
     nextResults[adsetId] = result.count;
 
@@ -995,6 +1450,30 @@ export async function autoPauseEmployee(settings) {
             { $set: { endedAt: new Date(), status: "PAUSED" } }
           );
 
+          // Ghi nhớ nhóm đã tắt tự động (kèm ngưỡng lúc tắt) để sau này
+          // quét lại: nếu FB cập nhật chỉ số và nhóm đã trở lại trong ngưỡng
+          // thì bật lại. Lưu thêm `result` = số KQ lúc tắt để khi bật lại
+          // nâng ngưỡng tiếp từ đúng mốc đó.
+          upsertAutoPaused(autoPaused, {
+            adsetId,
+            accountId: m.accountId || "",
+            accountName: m.accountName || "",
+            name: adset.name || m.name,
+            campaignName: adset.campaign?.name || m.campaignName || "",
+            campaignId: adset.campaign?.id || m.campaignId || "",
+            maxSpend: currentMaxSpend,
+            maxPrice: limitPrice,
+            maxCpm: limitCpm,
+            reason,
+            pausedAt: new Date().toISOString(),
+            spend: metrics.spend,
+            price,
+            cpm: metrics.cpm,
+            result: result.count,
+            resultLabel: result.label,
+            campaignPaused,
+          });
+
           // Gửi cảnh báo Telegram cho nhân viên (nếu có cấu hình)
           try {
             const priceLabel = useCpc ? "CPC" : useCpl ? "CPL" : "CPR";
@@ -1050,13 +1529,14 @@ export async function autoPauseEmployee(settings) {
     });
   }
 
-  // Lưu lại ngưỡng đã nâng + số KQ mới nhất
+  // Lưu lại ngưỡng đã nâng + số KQ mới nhất + danh sách nhóm đã tắt tự động
   await CampSettings.updateOne(
     { ownerKey: settings.ownerKey },
     {
       $set: {
         monitored: stillMonitored,
-        prevResults: { ...(settings.prevResults || {}), ...nextResults },
+        autoPaused,
+        prevResults: { ...basePrevResults, ...nextResults },
       },
     }
   );
@@ -1133,6 +1613,15 @@ export async function scanEmployee(settings, { force = false, accountIds = [] } 
 
   try {
     const { actions } = await autoPauseEmployee(settings);
+    // Quét nhóm đã tắt tự động: nếu FB đã cập nhật chỉ số và nhóm không còn
+    // vượt ngưỡng -> bật lại.
+    let resumeActions = [];
+    try {
+      const res = await autoResumeEmployee(settings, { force });
+      resumeActions = res.actions || [];
+    } catch (e) {
+      console.error("Lỗi quét bật lại nhóm đã tắt tự động:", e);
+    }
     const allItems = data.flatMap((acc) =>
       (acc.items || [])
         .filter((it) => it.delivering !== false)
@@ -1145,7 +1634,7 @@ export async function scanEmployee(settings, { force = false, accountIds = [] } 
     if (allItems.length) {
       await recordEmployeeSamples(settings.ownerKey, settings.employeeName, allItems);
     }
-    return { actions, skipped: false, data };
+    return { actions: [...actions, ...resumeActions], skipped: false, data };
   } catch (e) {
     await CampSettings.updateOne(
       { ownerKey: settings.ownerKey },

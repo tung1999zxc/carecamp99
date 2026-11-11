@@ -121,9 +121,11 @@ function NotifyTab({ logs, reload }) {
                       ? "🚀 Lên camp"
                       : l.type === "auto_pause"
                         ? "🛑 Tự tắt"
-                        : l.type === "raise_threshold"
-                          ? "🚀 Nâng ngưỡng"
-                          : "✋ Thủ công"}
+                        : l.type === "auto_enable"
+                          ? "♻️ Bật lại"
+                          : l.type === "raise_threshold"
+                            ? "🚀 Nâng ngưỡng"
+                            : "✋ Thủ công"}
                   </span>
                 </td>
                 <td>{l.adsetName || "—"}</td>

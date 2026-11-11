@@ -40,6 +40,7 @@ const API_SETTINGS = "/api/care-camp/my-settings";
 const API_ADSETS = "/api/care-camp/adsets";
 const API_CHECK = "/api/care-camp/check";
 const API_LOGS = "/api/care-camp/logs";
+const API_AUTO_PAUSED = "/api/care-camp/auto-paused";
 
 /* --------------------------------------------------------------------------
  * Helpers
@@ -118,6 +119,9 @@ export default function CareCampPage() {
   const [checking, setChecking] = useState(false);
   const [logs, setLogs] = useState([]);
   const [logsLoading, setLogsLoading] = useState(false);
+  // Nhóm đã bị hệ thống tắt tự động (chờ FB cập nhật chỉ số để bật lại)
+  const [autoPaused, setAutoPaused] = useState([]);
+  const [autoPausedLoading, setAutoPausedLoading] = useState(false);
   const [search, setSearch] = useState("");
 
   // Bảng "nhóm đang chạy" ở tab Tự Động Tắt (chọn được cả nhóm mới chưa tiêu tiền)
@@ -155,6 +159,7 @@ export default function CareCampPage() {
       setRunning(!!d.running);
       setHasToken(!!d.hasToken);
       setMonitored(Array.isArray(d.monitored) ? d.monitored : []);
+      setAutoPaused(Array.isArray(d.autoPaused) ? d.autoPaused : []);
       setPrevResults(d.prevResults || {});
       if (Array.isArray(d.accounts) && d.accounts.length) {
         const ids = d.accounts.map((a) => a.id).filter(Boolean);
@@ -282,6 +287,55 @@ export default function CareCampPage() {
     loadLogs();
   }, [loadLogs]);
 
+  /* ---------------- Load nhóm đã tắt tự động ---------------- */
+  const loadAutoPaused = useCallback(async (silent = false) => {
+    try {
+      const res = await fetch(API_AUTO_PAUSED, { cache: "no-store" });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Lỗi tải danh sách nhóm đã tắt.");
+      setAutoPaused(json.data?.autoPaused || []);
+    } catch (e) {
+      console.error(e);
+      if (!silent) message.error(e?.message || "Lỗi tải danh sách nhóm đã tắt.");
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAutoPaused(true);
+  }, [loadAutoPaused]);
+
+  /* ---------------- Quét bật lại nhóm đã tắt tự động ---------------- */
+  const rescanAutoPaused = async () => {
+    setAutoPausedLoading(true);
+    try {
+      const res = await fetch(API_AUTO_PAUSED, { method: "POST" });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Lỗi khi quét bật lại.");
+      const resumed = (json.actions || []).filter((a) => a.type === "resume");
+      const errors = (json.actions || []).filter((a) => a.type === "error");
+      await loadAutoPaused(true);
+      await loadLogs();
+      if (resumed.length > 0) {
+        message.success(
+          `Đã bật lại ${resumed.length} nhóm đã trở lại trong ngưỡng cho phép.`,
+        );
+      } else if (errors.length > 0) {
+        message.warning(
+          `Không bật lại được nhóm nào (${errors.length} lỗi). Xem nhật ký để biết chi tiết.`,
+        );
+      } else {
+        message.info(
+          "Chưa có nhóm nào đủ điều kiện bật lại — các nhóm vẫn còn vượt ngưỡng.",
+        );
+      }
+    } catch (e) {
+      console.error(e);
+      message.error(e?.message || "Lỗi khi quét bật lại.");
+    } finally {
+      setAutoPausedLoading(false);
+    }
+  };
+
   /* ---------------- Tự động quét mỗi 1 phút ---------------- */
   const [autoScan, setAutoScan] = useState(true);
   const [lastScanAt, setLastScanAt] = useState(null);
@@ -318,20 +372,32 @@ export default function CareCampPage() {
       if (flat.length) setRows(flat);
       const actions = data.actions || [];
       const paused = actions.filter((a) => a.type === "pause").length;
+      const resumed = actions.filter((a) => a.type === "resume").length;
       setLastScanAt(new Date());
-      if (paused > 0) {
-        message.warning(
-          `🔄 Quét tự động: đã tắt ${paused} nhóm vượt ngưỡng.`,
-          4,
-        );
+      if (paused > 0 || resumed > 0) {
+        if (paused > 0) {
+          message.warning(
+            `🔄 Quét tự động: đã tắt ${paused} nhóm vượt ngưỡng.`,
+            4,
+          );
+        }
+        if (resumed > 0) {
+          message.success(
+            `♻️ Quét tự động: đã bật lại ${resumed} nhóm đã trở lại trong ngưỡng.`,
+            4,
+          );
+        }
         loadLogs();
+        loadAutoPaused(true);
+        // Nhóm bị tắt sẽ bị gỡ khỏi danh sách giám sát -> cập nhật lại bảng.
+        loadSettings();
       }
     } catch (e) {
       console.error("[AutoScan]", e);
     } finally {
       scanningRef.current = false;
     }
-  }, [loadLogs, loadSettings]);
+  }, [loadLogs, loadSettings, loadAutoPaused]);
 
   useEffect(() => {
     runAutoScanRef.current = runAutoScan;
@@ -440,10 +506,13 @@ export default function CareCampPage() {
   };
 
   const stopMonitoring = async () => {
-    const ok = await saveSettings({ running: false });
+    // Dừng giám sát -> xoá sạch danh sách nhóm đang giám sát.
+    const ok = await saveSettings({ running: false, monitored: [] });
     if (ok) {
+      setMonitored([]);
       // Dừng giám sát -> nhảy về bảng cũ (Bảng Chỉ Số)
       setTab("metrics");
+      message.success("Đã dừng giám sát và xoá danh sách nhóm theo dõi.");
     }
   };
 
@@ -479,14 +548,16 @@ export default function CareCampPage() {
       if (flat.length) setRows(flat);
       if ((data.actions || []).length) {
         const paused = data.actions.filter((a) => a.type === "pause").length;
+        const resumed = data.actions.filter((a) => a.type === "resume").length;
         message.success(
-          `Đã quét. Tắt ${paused} nhóm, ${data.actions.length} hành động.`,
+          `Đã quét. Tắt ${paused} nhóm, bật lại ${resumed} nhóm, ${data.actions.length} hành động.`,
         );
       } else {
         message.success("Đã quét — không có nhóm nào vượt ngưỡng.");
       }
       await loadSettings();
       await loadLogs();
+      await loadAutoPaused(true);
     } catch (e) {
       console.error(e);
       message.error(e?.message || "Lỗi khi quét.");
@@ -515,17 +586,22 @@ export default function CareCampPage() {
         });
         const json = await res.json();
         if (!res.ok) throw new Error(json.error || "Lỗi thao tác.");
-        message.success(
-          action === "pause"
-            ? `Đã tắt nhóm "${row.name}".`
-            : `Đã bật lại nhóm "${row.name}".`,
-        );
+        if (action === "pause") {
+          // Nhóm đã tắt -> không còn ở bảng "đang được giám sát".
+          setMonitored((prev) =>
+            prev.filter((m) => String(m.adsetId) !== String(row.adsetId)),
+          );
+          message.success(`Đã tắt nhóm "${row.name}".`);
+        } else {
+          message.success(`Đã bật lại nhóm "${row.name}".`);
+        }
         loadAdsets();
+        loadAutoPaused(true);
       } catch (e) {
         message.error(e?.message || "Lỗi thao tác.");
       }
     },
-    [loadAdsets],
+    [loadAdsets, loadAutoPaused],
   );
 
   const pauseCampaign = useCallback(async (row) => {
@@ -1376,6 +1452,166 @@ export default function CareCampPage() {
     [removeFromMonitoring, toggleStatus],
   );
 
+  /* ---------------- Cột bảng NHÓM ĐÃ TẮT TỰ ĐỘNG ---------------- */
+  const autoPausedColumns = useMemo(
+    () => [
+      {
+        title: "Tài khoản",
+        dataIndex: "accountName",
+        key: "accountName",
+        width: 140,
+        render: (v, r) => (
+          <span style={{ fontSize: 12, color: "#475569" }}>
+            {v || r.accountId || "—"}
+          </span>
+        ),
+      },
+      {
+        title: "Chiến dịch",
+        dataIndex: "campaignName",
+        key: "campaignName",
+        width: 170,
+        render: (v) => (
+          <span style={{ fontSize: 12, color: "#2563eb", fontWeight: 600 }}>
+            {v || "-"}
+          </span>
+        ),
+      },
+      {
+        title: "Nhóm quảng cáo",
+        dataIndex: "name",
+        key: "name",
+        render: (v, r) => (
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>
+              {v || "-"}
+              {r.tag && (
+                <Tag color="purple" style={{ marginLeft: 4 }}>
+                  {r.tag}
+                </Tag>
+              )}
+            </div>
+            {r.adsetId && (
+              <div
+                style={{
+                  fontSize: 10,
+                  color: "#94a3b8",
+                  fontFamily: "monospace",
+                }}
+              >
+                {r.adsetId}
+              </div>
+            )}
+          </div>
+        ),
+      },
+      {
+        title: "Tiêu lúc tắt",
+        key: "spend",
+        width: 120,
+        align: "right",
+        render: (_, r) => (
+          <span
+            style={{ fontFamily: "monospace", fontWeight: 700, color: "#dc2626" }}
+          >
+            {money(r.spend || 0)} đ
+          </span>
+        ),
+      },
+      {
+        title: "Giá / KQ",
+        key: "price",
+        width: 120,
+        align: "right",
+        render: (_, r) => (
+          <div style={{ fontFamily: "monospace", fontSize: 12 }}>
+            <div style={{ fontWeight: 700 }}>
+              {r.result || 0} KQ{" "}
+              <span style={{ color: "#94a3b8", fontSize: 10 }}>
+                {r.resultLabel || "—"}
+              </span>
+            </div>
+            <div style={{ color: r.price > 0 ? "#dc2626" : "#94a3b8" }}>
+              {r.price > 0 ? `${money(r.price)} đ` : "-"}
+            </div>
+          </div>
+        ),
+      },
+      {
+        title: "CPM",
+        key: "cpm",
+        width: 90,
+        align: "right",
+        render: (_, r) => (
+          <span style={{ fontFamily: "monospace", fontSize: 12, color: "#dc2626" }}>
+            {money(Math.floor(r.cpm || 0))} đ
+          </span>
+        ),
+      },
+      {
+        title: "Ngưỡng đã dùng",
+        key: "limits",
+        width: 200,
+        render: (_, r) => (
+          <span style={{ fontFamily: "monospace", fontSize: 11, color: "#334155" }}>
+            {money(r.maxSpend)} / {money(r.maxPrice)} / {money(r.maxCpm)}
+          </span>
+        ),
+      },
+      {
+        title: "KQ lúc tắt",
+        key: "resultAtPause",
+        width: 110,
+        align: "right",
+        render: (_, r) => (
+          <span style={{ fontFamily: "monospace", fontSize: 12, color: "#475569" }}>
+            {r.result ?? 0} KQ
+            <div style={{ fontSize: 10, color: "#94a3b8" }}>
+              {r.resultLabel || "—"}
+            </div>
+          </span>
+        ),
+      },
+      {
+        title: "Lý do tắt",
+        dataIndex: "reason",
+        key: "reason",
+        width: 180,
+        render: (v) => (
+          <span style={{ fontSize: 12, color: "#b45309" }}>{v || "—"}</span>
+        ),
+      },
+      {
+        title: "Thời điểm tắt",
+        dataIndex: "pausedAt",
+        key: "pausedAt",
+        width: 160,
+        render: (v) => (
+          <span style={{ fontSize: 12, color: "#64748b" }}>
+            {v ? new Date(v).toLocaleString("vi-VN") : "-"}
+          </span>
+        ),
+      },
+      {
+        title: "Thao tác",
+        key: "act",
+        width: 110,
+        render: (_, r) => (
+          <Space size={4}>
+            <Tooltip title="Bật lại nhóm này ngay">
+              <Button
+                size="small"
+                icon={<PlayCircleOutlined />}
+                onClick={() => toggleStatus(r, "resume")}
+              />
+            </Tooltip>
+          </Space>
+        ),
+      },
+    ],
+    [toggleStatus],
+  );
+
   /* ---------------- Bảng log ---------------- */
   const logColumns = [
     {
@@ -1396,6 +1632,7 @@ export default function CareCampPage() {
           raise_threshold: { c: "blue", t: "NÂNG NGƯỠNG" },
           manual_pause: { c: "orange", t: "TẮT TAY" },
           manual_resume: { c: "green", t: "BẬT TAY" },
+          auto_enable: { c: "green", t: "BẬT LẠI" },
           quick_create: { c: "green", t: "LÊN CAMP" },
           error: { c: "orange", t: "LỖI" },
           removed: { c: "default", t: "ĐÃ XOÁ" },
@@ -1769,6 +2006,91 @@ export default function CareCampPage() {
             💡 Bảng này liệt kê riêng <b>các nhóm đang được giám sát</b>. Nhóm bị
             tắt tự động sẽ không còn xuất hiện sau khi quét. Bấm 🗑 để{" "}
             <b>bỏ giám sát</b> một nhóm mà không cần dừng toàn bộ.
+          </div>
+
+          {/* ============ BẢNG NHÓM ĐÃ TẮT TỰ ĐỘNG ============ */}
+          <div
+            style={{
+              marginTop: 14,
+              background: "#fff",
+              border: "1px solid #fecaca",
+              borderRadius: 12,
+              padding: 14,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                gap: 10,
+                alignItems: "center",
+                marginBottom: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <h3 style={{ margin: 0, fontSize: 15, color: "#991b1b" }}>
+                🛑 Nhóm đã tắt tự động
+              </h3>
+              <Tag color="red">{autoPaused.length} nhóm</Tag>
+              <div style={{ flex: 1 }} />
+              <Button
+                icon={<ReloadOutlined />}
+                loading={autoPausedLoading}
+                onClick={() => loadAutoPaused()}
+              >
+                Làm mới
+              </Button>
+              <Button
+                type="primary"
+                danger
+                icon={<PlayCircleOutlined />}
+                loading={autoPausedLoading}
+                disabled={autoPaused.length === 0}
+                onClick={rescanAutoPaused}
+              >
+                ♻️ Quét &amp; bật lại nhóm đủ điều kiện
+              </Button>
+            </div>
+
+            {autoPaused.length === 0 ? (
+              <Alert
+                type="success"
+                showIcon
+                title="Chưa có nhóm nào bị tắt tự động."
+                description="Khi nhóm vượt ngưỡng và bị hệ thống tắt, nhóm sẽ xuất hiện trong bảng này để theo dõi."
+              />
+            ) : (
+              <Table
+                size="small"
+                rowKey="adsetId"
+                loading={autoPausedLoading}
+                columns={autoPausedColumns}
+                dataSource={autoPaused.map((p) => ({
+                  ...p,
+                  key: String(p.adsetId),
+                  tag: extractTag(p.name),
+                }))}
+                scroll={{ x: 1400 }}
+                pagination={{ pageSize: 10, showSizeChanger: true }}
+              />
+            )}
+
+            <div
+              style={{
+                marginTop: 12,
+                fontSize: 11,
+                color: "#475569",
+                background: "#fef2f2",
+                border: "1px dashed #fecaca",
+                borderRadius: 8,
+                padding: 10,
+              }}
+            >
+              💡 Facebook thường cập nhật chỉ số <b>chậm hơn bình thường</b>, nên
+              nhóm có thể bị tắt sớm khi thực tế chưa vượt ngưỡng. Bấm{" "}
+              <b>♻️ Quét &amp; bật lại</b> để đọc lại chỉ số mới nhất: nhóm nào{" "}
+              <b>đã trở lại trong ngưỡng cho phép</b> sẽ được bật lại tự động;
+              nhóm vẫn còn vượt ngưỡng thì tiếp tục giữ nguyên trạng thái tắt.
+            </div>
           </div>
         </div>
       ) : (

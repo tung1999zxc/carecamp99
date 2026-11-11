@@ -51,6 +51,9 @@ const CampSettingsSchema = new Schema(
     isRunning: { type: Boolean, default: false },
     adsetIds: { type: [String], default: [] }, // nhóm đang được giám sát
     monitored: { type: Array, default: [] }, // cấu hình riêng từng nhóm đang giám sát
+    // Nhóm đã bị hệ thống tắt tự động — chờ FB cập nhật lại chỉ số,
+    // nếu vẫn nằm trong ngưỡng cho phép thì bật lại.
+    autoPaused: { type: Array, default: [] },
     prevResults: { type: Schema.Types.Mixed, default: {} }, // số KQ lần quét trước
     lastRunAt: { type: Date, default: null },
     // Lần đọc Graph gần nhất và snapshot nhóm, theo accountId.

@@ -231,6 +231,54 @@ export async function POST(req) {
     } catch (e) {
       console.error("Lỗi ghi log thao tác tay:", e);
     }
+
+    // Bật tay 1 nhóm đang nằm trong danh sách "tắt tự động" -> gỡ khỏi danh sách,
+    // không cần chờ vòng quét bật lại.
+    if (status === "ACTIVE") {
+      try {
+        const { CampSettings } = await import("@/lib/models");
+        const doc = await CampSettings.findOne({ ownerKey: ctx.ownerKey })
+          .select("autoPaused")
+          .lean();
+        const list = Array.isArray(doc?.autoPaused) ? doc.autoPaused : [];
+        if (list.some((p) => String(p.adsetId) === String(id))) {
+          await CampSettings.updateOne(
+            { ownerKey: ctx.ownerKey },
+            {
+              $set: {
+                autoPaused: list.filter(
+                  (p) => String(p.adsetId) !== String(id),
+                ),
+              },
+            }
+          );
+        }
+      } catch (e) {
+        console.error("Lỗi cập nhật danh sách tắt tự động:", e);
+      }
+    }
+
+    // TẮT nhóm -> gỡ khỏi danh sách "đang được giám sát".
+    // Nhóm đã tắt không cần theo dõi nữa (nếu bị tắt tự động thì đã nằm ở
+    // bảng "nhóm đã tắt tự động").
+    if (status === "PAUSED") {
+      try {
+        const { CampSettings } = await import("@/lib/models");
+        const doc = await CampSettings.findOne({ ownerKey: ctx.ownerKey })
+          .select("monitored")
+          .lean();
+        const list = Array.isArray(doc?.monitored) ? doc.monitored : [];
+        const next = list.filter((m) => String(m.adsetId) !== String(id));
+        if (next.length !== list.length) {
+          await CampSettings.updateOne(
+            { ownerKey: ctx.ownerKey },
+            { $set: { monitored: next } }
+          );
+        }
+      } catch (e) {
+        console.error("Lỗi gỡ nhóm khỏi danh sách giám sát:", e);
+      }
+    }
   }
 
   if (status === "PAUSED") {

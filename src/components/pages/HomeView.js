@@ -275,10 +275,12 @@ export default function HomePage() {
                               : "badge-gray"
                       }`}
                     >
-                      {l.type === "quick_create"
-                        ? "🚀 Lên camp"
-                        : l.type === "auto_pause"
-                          ? "🛑 Tự tắt"
+                    {l.type === "quick_create"
+                      ? "🚀 Lên camp"
+                      : l.type === "auto_pause"
+                        ? "🛑 Tự tắt"
+                        : l.type === "auto_enable"
+                          ? "♻️ Bật lại"
                           : l.type === "raise_threshold"
                             ? "🚀 Nâng ngưỡng"
                             : "✋ Thủ công"}
