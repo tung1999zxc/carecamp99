@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import {
@@ -30,7 +31,7 @@ export const maxDuration = 300;
  * POST /api/care-camp/adsets  { adsetId, action: "pause" | "resume" }
  * POST /api/care-camp/adsets  { type: "campaign", campaignId, action: "pause" }
  */
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -101,7 +102,7 @@ export async function GET(req) {
   });
 }
 
-export async function POST(req) {
+async function __POST(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -116,11 +117,17 @@ export async function POST(req) {
       .filter(Boolean)
       .map((id) => ({ id, name: id }));
 
-    await saveEmployeeSettings(ctx.ownerKey, {
-      token: (body.accessToken || "").trim(),
-      accounts,
-    });
-
+    try {
+      await saveEmployeeSettings(ctx.ownerKey, {
+        token: (body.accessToken || "").trim(),
+        accounts,
+      });
+    } catch (e) {
+      return NextResponse.json(
+        { error: e?.message || "Lỗi lưu token." },
+        { status: 400 }
+      );
+    }
     return NextResponse.json({
       ok: true,
       message: "Đã lưu token & tài khoản QC của bạn",
@@ -168,9 +175,15 @@ export async function POST(req) {
 
   try {
     if (isCampaign) {
-      await setCampaignStatus(id, token, status, accountId);
+      await setCampaignStatus(id, token, status, accountId, {
+        ownerKey: ctx.ownerKey,
+        token,
+      });
     } else {
-      await setAdsetStatus(id, token, status, accountId);
+      await setAdsetStatus(id, token, status, accountId, {
+        ownerKey: ctx.ownerKey,
+        token,
+      });
     }
   } catch (e) {
     const code = e?.metaError?.code;
@@ -296,3 +309,6 @@ export async function POST(req) {
 
   return NextResponse.json({ success: true, status });
 }
+
+export const GET = withJsonErrors(__GET);
+export const POST = withJsonErrors(__POST);

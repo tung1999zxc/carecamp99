@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
@@ -13,6 +14,9 @@ export const maxDuration = 60;
  * phiên Facebook của trình duyệt. Trên web, server không có cookie đó,
  * nên ta thử nhiều nguồn (adsmanager / business.facebook.com / mbasic)
  * và nếu không tìm thấy thì UI sẽ tự mở popup OAuth (luồng chuẩn).
+ *
+ * GHI CHÚ: token EAAW… (User token của app trong hệ thống) là loại DUY NHẤT
+ * đọc được tài khoản QC. Regex ở đây quét cả EAAB lẫn EAAW.
  */
 const SOURCES = [
   "https://adsmanager.facebook.com/adsmanager/manage/campaigns",
@@ -25,9 +29,9 @@ const UA =
   "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
 const TOKEN_PATTERNS = [
-  /"access_token"\s*:\s*"(EAAB[A-Za-z0-9_\-]+)"/g,
-  /"(EAAB[A-Za-z0-9_\-]{20,})"/g,
-  /(EAAB[A-Za-z0-9_\-]{20,})/g,
+  /"access_token"\s*:\s*"(EAA[A-Za-z0-9_\-]+)"/g,
+  /"(EAA[A-Za-z0-9_\-]{40,})"/g,
+  /(EAA[A-Za-z0-9_\-]{40,})/g,
 ];
 
 function extractToken(html) {
@@ -39,7 +43,7 @@ function extractToken(html) {
   return "";
 }
 
-export async function POST(req) {
+async function __POST(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -81,3 +85,5 @@ export async function POST(req) {
     tried,
   });
 }
+
+export const POST = withJsonErrors(__POST);

@@ -76,19 +76,60 @@ Admin tạo tài khoản nhân viên tại trang **Tài Khoản**.
 - Modal chi tiết: bảng tài khoản QC + danh sách tên nhóm đang chạy.
 - Tab "Nhân viên": ai đã dùng Care Camp, số TK, số nhóm đang giám sát.
 
-## 6. Cron tự động tắt (mỗi 10 phút)
+## 6. Cron tự động tắt (mỗi 1 phút)
 
 `vercel.json` đã khai báo:
 
 ```json
-{ "crons": [{ "path": "/api/care-camp/check", "schedule": "*/10 * * * *" }] }
+{ "crons": [{ "path": "/api/care-camp/check", "schedule": "* * * * *" }] }
 ```
+
+> ⚠️ **Cron mỗi phút (`* * * * *`) chỉ chạy được trên gói Vercel Pro.**
+> Gói Hobby chỉ cho cron **1 lần/ngày**. Nếu dùng Hobby, đổi schedule thành
+> `0 * * * *` (mỗi giờ) hoặc dùng cron ngoài (cron-job.org, EasyCron…).
 
 Vercel tự gửi header `Authorization: Bearer <CRON_SECRET>`. Ngoài Vercel, dùng cron của hệ điều hành:
 
 ```bash
 curl -H "Authorization: Bearer $CRON_SECRET" https://your-domain.com/api/care-camp/check
 ```
+
+### Deploy lên Vercel
+
+```bash
+npm i -g vercel
+vercel login
+vercel link          # chọn project
+vercel env add MONGODB_URI production        # ... lặp lại cho các biến bên dưới
+vercel --prod
+```
+
+**Biến môi trường BẮT BUỘC trên Vercel** (`.env` không được commit):
+
+| Biến | Ghi chú |
+|---|---|
+| `MONGODB_URI` | MongoDB Atlas — dùng chung DB với local để không mất dữ liệu |
+| `FB_APP_ID` / `FB_APP_SECRET` | Meta app |
+| `AUTH_SECRET` | chuỗi ngẫu nhiên (không dùng `change-me-please`) |
+| `CRON_SECRET` | chuỗi ngẫu nhiên — Vercel dùng để xác thực cron |
+| `NEXT_PUBLIC_APP_URL` | domain Vercel, vd `https://carecamp.vercel.app` |
+| `FB_REDIRECT_URI` | `https://<domain>/api/care-camp/facebook/callback` — phải đăng ký trong Meta Developers |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | fallback chung (khuyến nghị để trống, mỗi người tự cấu hình) |
+| `META_GRAPH_VERSION` | mặc định `v20.0` |
+
+**Sau khi deploy:**
+
+1. Trong **Meta Developers → Settings → Basic → Valid OAuth Redirect URIs**, thêm
+   `https://<domain-cua-ban>/api/care-camp/facebook/callback`.
+2. Mở trang **⚙️ Cấu Hình → Kết nối Facebook & lấy token** trên domain mới,
+   bấm **Kết nối Facebook** để cấp quyền `ads_read, ads_management, business_management`.
+3. Vào tab **🍪 Chỉ lấy cookie phiên Facebook** trong extension → lấy cookie →
+   gửi về domain Vercel (đổi *API base URL* trong tab Cấu hình của extension).
+4. Bật **giám sát** cho các nhóm cần theo dõi → cron sẽ tự quét mỗi phút.
+
+> 💡 Extension dùng header `Cookie` + `User-Agent` Chrome cho mọi lời gọi
+> Graph API — đây là điều kiện bắt buộc với token app1 (`EAAB…`).
+> Cookie được lưu trong MongoDB nên server Vercel dùng lại được.
 
 ## 7. Collections trong MongoDB
 

@@ -1,4 +1,5 @@
 "use client";
+import { readJson } from "@/lib/json";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
@@ -25,8 +26,8 @@ export default function HomePage() {
       fetch(`/api/care-camp/reports?${params}`, { cache: "no-store" }),
       fetch(`/api/care-camp/logs?${logParams}`, { cache: "no-store" }),
     ]);
-    const rd = await r.json();
-    const ld = await l.json();
+    const rd = await readJson(r);
+    const ld = await readJson(l);
     if (rd.ok) setStats(rd);
     if (ld.data) setLogs(ld.data);
   }
@@ -39,7 +40,7 @@ export default function HomePage() {
   async function runAuto() {
     setMsg(null);
     const res = await fetch("/api/care-camp/check", { cache: "no-store" });
-    const data = await res.json();
+    const data = await readJson(res);
     if (!res.ok) return setMsg({ type: "red", text: data.error });
     setMsg({
       type: "green",

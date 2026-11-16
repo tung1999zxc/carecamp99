@@ -1,4 +1,5 @@
 "use client";
+import { readJson } from "@/lib/json";
 
 import { useCallback, useEffect, useState } from "react";
 
@@ -16,7 +17,7 @@ export default function ReportsPage() {
     if (date) params.set("date", date);
     if (employee) params.set("employee", employee);
     const res = await fetch(`/api/care-camp/reports?${params}`, { cache: "no-store" });
-    const json = await res.json();
+    const json = await readJson(res);
     if (json.ok) {
       setData(json);
       setDates(json.dates || []);

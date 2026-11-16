@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import { GRAPH_BASE } from "@/lib/meta";
+import { baseHeaders, buildCookieHeader, resolveFbCookies } from "@/lib/metaFetch";
 import { getCachedAdAccounts, setCachedAdAccounts } from "@/lib/careCampCache";
 import { getRedirectUri } from "@/lib/facebookAuth";
 
@@ -12,7 +14,7 @@ export const dynamic = "force-dynamic";
  * GET /api/care-camp/token-check?token=EAAB...   (kiểm tra 1 token cụ thể)
  * GET /api/care-camp/token-check                 (kiểm tra token đang lưu của nhân viên)
  */
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -38,17 +40,27 @@ export async function GET(req) {
 
   // Không truyền token -> dùng token đang lưu của nhân viên
   let targetToken = token;
+  let ownerKey = "";
   if (!targetToken) {
     const ctx = await getOwnerContext(user);
     targetToken = ctx.token || "";
+    ownerKey = ctx.ownerKey || "";
+  } else {
+    ownerKey = (await getOwnerContext(user))?.ownerKey || "";
   }
   if (!targetToken)
     return NextResponse.json({ error: "Thiếu token" }, { status: 400 });
 
+  const cookieHeader = buildCookieHeader(
+    await resolveFbCookies(ownerKey, targetToken)
+  );
+  const graphHeaders = baseHeaders(cookieHeader);
+
   const info = await fetch(
     `${GRAPH_BASE}/debug_token?input_token=${encodeURIComponent(
       targetToken
-    )}&access_token=${encodeURIComponent(appToken)}`
+    )}&access_token=${encodeURIComponent(appToken)}`,
+    { headers: graphHeaders, cache: "no-store" }
   ).then((r) => r.json());
 
   const data = info?.data || {};
@@ -74,7 +86,8 @@ export async function GET(req) {
       }));
     } else {
       const accRes = await fetch(
-        `${GRAPH_BASE}/me/adaccounts?fields=id,name,account_id,currency,balance&limit=100&access_token=${encodeURIComponent(targetToken)}`
+        `${GRAPH_BASE}/me/adaccounts?fields=id,name,account_id,currency,balance&limit=100&access_token=${encodeURIComponent(targetToken)}`,
+        { headers: graphHeaders, cache: "no-store" }
       ).then((r) => r.json());
       if (accRes?.error) {
         accounts = [{ error: accRes.error.message }];
@@ -119,3 +132,5 @@ export async function GET(req) {
     })),
   });
 }
+
+export const GET = withJsonErrors(__GET);

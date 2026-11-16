@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models";
 import { hashPassword } from "@/lib/auth";
@@ -7,7 +8,7 @@ import { hashPassword } from "@/lib/auth";
  * Tạo tài khoản admin mặc định (chạy 1 lần): node scripts/seed-admin.js
  * hoặc gọi POST /api/auth/seed-admin (chỉ chạy được khi chưa có admin nào)
  */
-export async function POST(req) {
+async function __POST(req) {
   await connectDB();
   const count = await User.countDocuments({ role: "admin" });
   if (count > 0) {
@@ -26,3 +27,5 @@ export async function POST(req) {
   });
   return NextResponse.json({ ok: true, email, id: user._id });
 }
+
+export const POST = withJsonErrors(__POST);

@@ -1,4 +1,5 @@
 "use client";
+import { readJson } from "@/lib/json";
 
 import { useCallback, useEffect, useState } from "react";
 
@@ -13,7 +14,7 @@ export default function AccountsPage() {
 
   const load = useCallback(async () => {
     const res = await fetch("/api/accounts", { cache: "no-store" });
-    const data = await res.json();
+    const data = await readJson(res);
     if (!data.ok) return;
     if (data.users) {
       setUsers(data.users);
@@ -39,7 +40,7 @@ export default function AccountsPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "create-user", ...form }),
     });
-    const data = await res.json();
+    const data = await readJson(res);
     if (!res.ok) return setMsg({ type: "red", text: data.error });
     setMsg({ type: "green", text: `✅ Đã tạo tài khoản ${data.user.email}` });
     setForm({ name: "", email: "", password: "", role: "mkt" });
@@ -73,7 +74,7 @@ export default function AccountsPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "change-password", ...pw }),
     });
-    const data = await res.json();
+    const data = await readJson(res);
     setMsg(
       data.ok
         ? { type: "green", text: "🔐 Đã đổi mật khẩu" }
@@ -89,7 +90,7 @@ export default function AccountsPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "save-profile", ...profile }),
     });
-    const data = await res.json();
+    const data = await readJson(res);
     setMsg(
       data.ok
         ? { type: "green", text: "💾 Đã lưu token & tài khoản QC của bạn" }

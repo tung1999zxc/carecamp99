@@ -1,4 +1,5 @@
 "use client";
+import { readJson } from "@/lib/json";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
@@ -193,7 +194,7 @@ export default function QuickCampView() {
     setLoading(true);
     try {
       const res = await fetch("/api/care-camp/quick-camp", { cache: "no-store" });
-      const data = await res.json();
+      const data = await readJson(res);
       if (!res.ok) throw new Error(data.error || "Không tải được dữ liệu");
       setHasToken(!!data.hasToken);
       setAccounts(data.accounts || []);
@@ -258,7 +259,7 @@ export default function QuickCampView() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "resolve", url: link, pageId }),
       });
-      const data = await res.json();
+      const data = await readJson(res);
       if (!res.ok || data.ok === false) throw new Error(data.error || "Không đọc được bài");
       setPreview(data);
       if (data.pageId) setPageId(data.pageId);
@@ -370,7 +371,7 @@ export default function QuickCampView() {
           name,
         }),
       });
-      const data = await res.json();
+      const data = await readJson(res);
       if (!res.ok || data.ok === false) throw new Error(data.error || "Không đăng được camp");
       setSuccess(data);
       setNameTouched(false);

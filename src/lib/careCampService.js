@@ -14,7 +14,9 @@ import {
   pauseCampaign,
   GRAPH_BASE,
 } from "./meta";
+import { baseHeaders, buildCookieHeader, resolveFbCookies } from "./metaFetch";
 import { accountTokenMap, bucketAccountTokens, ensureLegacyToken } from "./adAccountAdmin";
+import { isLikelyMetaToken } from "./metaToken";
 import {
   ADSETS_CACHE_TTL_MS,
   getCachedAdsets,
@@ -90,7 +92,17 @@ export async function saveEmployeeSettings(ownerKey, patch) {
 
   if (patch.token !== undefined || patch.accounts !== undefined) {
     const empPatch = {};
-    if (patch.token !== undefined) empPatch.accessToken = patch.token;
+    if (patch.token !== undefined) {
+      const raw = String(patch.token || "").trim();
+      // Chặn lưu giá trị rác (mật khẩu, "123456", ...) — nếu lưu, Meta sẽ báo
+      // "Invalid OAuth access token - Cannot parse access token" rất khó đoán.
+      if (raw && !isLikelyMetaToken(raw)) {
+        throw new Error(
+          "Token không hợp lệ: định dạng không giống Access Token của Facebook (phải bắt đầu bằng EAA… và dài >= 40 ký tự)."
+        );
+      }
+      empPatch.accessToken = raw;
+    }
     if (patch.accounts !== undefined)
       empPatch.accountIds = (patch.accounts || []).map((a) => {
         const id = String(a.id || "").replace(/^act_/i, "").trim();
@@ -170,7 +182,13 @@ async function accountLabel(token, accountId) {
     const url = new URL(`${GRAPH_BASE}/act_${id}`);
     url.searchParams.set("fields", "name");
     url.searchParams.set("access_token", token);
-    const data = await (await fetch(url.toString(), { cache: "no-store" })).json();
+    const cookieHeader = buildCookieHeader(await resolveFbCookies("", token));
+    const data = await (
+      await fetch(url.toString(), {
+        headers: baseHeaders(cookieHeader),
+        cache: "no-store",
+      })
+    ).json();
     const name = data?.name || id;
     accountNameCache.set(id, name);
     return name;
@@ -282,7 +300,13 @@ async function warnLowBalances(settings, liveByAdset, tokenFor) {
           "name,currency,balance,is_prepay_account,spend_cap,amount_spent"
         );
         url.searchParams.set("access_token", token);
-        acc = await (await fetch(url.toString(), { cache: "no-store" })).json();
+        const cookieHeader = buildCookieHeader(await resolveFbCookies("", token));
+        acc = await (
+          await fetch(url.toString(), {
+            headers: baseHeaders(cookieHeader),
+            cache: "no-store",
+          })
+        ).json();
       }
       if (acc?.error || !acc) continue;
 
@@ -404,6 +428,14 @@ export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
   const bypassCache = !!options.bypassCache;
   const out = [];
 
+  // Cookie phiên FB — bắt buộc với token app1 (EAAB…).
+  // Ưu tiên cookie truyền vào → theo ownerKey → tra theo accessToken.
+  const cookieHeader =
+    buildCookieHeader(options.cookies) ||
+    buildCookieHeader(
+      await resolveFbCookies(options.ownerKey || "", token)
+    );
+
   for (const rawId of ids) {
     const accountId = String(rawId).replace(/^act_/i, "");
     if (!accountId) continue;
@@ -429,7 +461,10 @@ export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
         "name,currency,balance,is_prepay_account,spend_cap,amount_spent"
       );
       accUrl.searchParams.set("access_token", token);
-      const accRes = await fetch(accUrl.toString(), { cache: "no-store" });
+      const accRes = await fetch(accUrl.toString(), {
+        headers: baseHeaders(cookieHeader),
+        cache: "no-store",
+      });
       const accData = await accRes.json();
       if (!accData?.error) {
         if (accData?.name) accountName = accData.name;
@@ -465,7 +500,10 @@ export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
 
     let listData;
     try {
-      const listRes = await fetch(listUrl.toString(), { cache: "no-store" });
+      const listRes = await fetch(listUrl.toString(), {
+        headers: baseHeaders(cookieHeader),
+        cache: "no-store",
+      });
       listData = await listRes.json();
     } catch (e) {
       out.push({
@@ -479,6 +517,11 @@ export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
     }
 
     if (listData?.error) {
+      console.error(
+        `Meta lỗi khi đọc adsets [${accountId}]: code=${listData.error.code} ` +
+          `${listData.error.message} | cookie=${cookieHeader ? "có" : "KHÔNG"} ` +
+          `ownerKey=${options.ownerKey || "-"}`
+      );
       out.push({
         accountId,
         accountName,
@@ -599,7 +642,8 @@ async function releaseAccountRead(ownerKey, accountId) {
 export async function getSharedAdItems(ownerKey, ids, token, options = {}) {
   const type = options.type || "adsets";
   const force = !!options.force;
-  if (type !== "adsets") return fetchAdItems(ids, token, type, options);
+  if (type !== "adsets")
+    return fetchAdItems(ids, token, type, { ...options, ownerKey });
 
   const clean = [...new Set((ids || []).map(cleanAccountId).filter(Boolean))];
   if (!clean.length) return [];
@@ -650,7 +694,10 @@ export async function getSharedAdItems(ownerKey, ids, token, options = {}) {
   if (claimed.length) {
     let fetched = [];
     try {
-      fetched = await fetchAdItems(claimed, token, type, { bypassCache: true });
+      fetched = await fetchAdItems(claimed, token, type, {
+        bypassCache: true,
+        ownerKey,
+      });
     } catch (e) {
       await Promise.all(claimed.map((id) => releaseAccountRead(ownerKey, id)));
       throw e;
@@ -835,7 +882,10 @@ async function fetchAdsetById(adsetId, token) {
     "name,status,effective_status,optimization_goal,campaign{id,name},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
   );
   url.searchParams.set("access_token", token);
-  const res = await fetch(url.toString(), { cache: "no-store" });
+  const res = await fetch(url.toString(), {
+    headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+    cache: "no-store",
+  });
   const adset = await res.json();
   if (adset?.error) throw new Error(adset.error.message);
   return adset;
@@ -888,7 +938,10 @@ async function fetchPausedAdsets(pausedList, tokenFor, { force = false } = {}) {
       );
       url.searchParams.set("limit", "500");
       url.searchParams.set("access_token", token);
-      const res = await fetch(url.toString(), { cache: "no-store" });
+      const res = await fetch(url.toString(), {
+        headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+        cache: "no-store",
+      });
       const data = await res.json();
       if (data?.error) continue;
       for (const node of data.data || []) {
@@ -1074,7 +1127,8 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
         adsetId,
         tokenFor(p.accountId),
         "ACTIVE",
-        p.accountId
+        p.accountId,
+        { ownerKey: settings.ownerKey }
       );
       if (!res?.success) {
         remaining.push(p);
@@ -1154,7 +1208,8 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
             adset.campaign.id,
             tokenFor(p.accountId),
             "ACTIVE",
-            p.accountId
+            p.accountId,
+            { ownerKey: settings.ownerKey }
           );
         } catch {
           /* bỏ qua lỗi bật lại chiến dịch */
@@ -1401,7 +1456,8 @@ export async function autoPauseEmployee(settings) {
           adsetId,
           tokenFor(m.accountId),
           "PAUSED",
-          m.accountId
+          m.accountId,
+          { ownerKey: settings.ownerKey }
         );
         if (pauseRes?.success) {
           let campaignPaused = false;
@@ -1410,7 +1466,8 @@ export async function autoPauseEmployee(settings) {
               await pauseCampaign(
                 adset.campaign.id,
                 tokenFor(m.accountId),
-                m.accountId
+                m.accountId,
+                { ownerKey: settings.ownerKey }
               );
               campaignPaused = true;
             } catch {

@@ -1,4 +1,5 @@
 "use client";
+import { readJson } from "@/lib/json";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -80,7 +81,7 @@ export default function InboxMerged() {
   /* ---------------- API helpers ---------------- */
   const apiGet = useCallback(async (qs = "") => {
     const res = await fetch(`/api/care-camp/inbox${qs}`, { cache: "no-store" });
-    const data = await res.json();
+    const data = await readJson(res);
     if (!res.ok || data.ok === false) throw new Error(data.error || "Lỗi tải dữ liệu");
     return data;
   }, []);
@@ -91,7 +92,7 @@ export default function InboxMerged() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await readJson(res);
     if (!res.ok || data.ok === false) throw new Error(data.error || "Lỗi xử lý");
     return data;
   }, []);

@@ -11,6 +11,7 @@ import ReportsView from "@/components/pages/ReportsView";
 import ChatbotView from "@/components/pages/ChatbotView";
 import AccountsView from "@/components/pages/AccountsView";
 import AdAccountsView from "@/components/pages/AdAccountsView";
+import ExtensionView from "@/components/pages/ExtensionView";
 
 /* --------------------------------------------------------------------------
  * Bảng đồ route -> component
@@ -24,6 +25,7 @@ const VIEWS = {
   "/chatbot": ChatbotView,
   "/accounts": AccountsView,
   "/ad-accounts": AdAccountsView,
+  "/extension": ExtensionView,
 };
 
 /** Chuẩn hoá pathname về đúng key có trong VIEWS (hỗ trợ route con) */

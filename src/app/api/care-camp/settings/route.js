@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import { getSettings, saveSettings } from "@/lib/careService";
 
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
   const { ownerKey } = await getOwnerContext(user);
@@ -23,7 +24,7 @@ export async function GET(req) {
   });
 }
 
-export async function PUT(req) {
+async function __PUT(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
   const { ownerKey } = await getOwnerContext(user);
@@ -42,3 +43,6 @@ export async function PUT(req) {
   const s = await saveSettings(ownerKey, patch);
   return NextResponse.json({ ok: true, settings: s });
 }
+
+export const GET = withJsonErrors(__GET);
+export const PUT = withJsonErrors(__PUT);

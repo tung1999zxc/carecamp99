@@ -7,7 +7,16 @@ const COOKIE_NAME = "cc_session";
 const MAX_AGE = 60 * 60 * 24 * 30; // 30 ngày
 
 function secret() {
-  return process.env.AUTH_SECRET || "care-camp-default-secret";
+  const value = (process.env.AUTH_SECRET || "").trim();
+  if (value) return value;
+  // Cảnh báo khi deploy production mà quên set AUTH_SECRET — nếu không,
+  // ai cũng đăng nhập được bằng cookie tự ký.
+  if (process.env.NODE_ENV === "production") {
+    console.error(
+      "[auth] Thiếu AUTH_SECRET — phiên đăng nhập không an toàn. Hãy set AUTH_SECRET trong .env / Vercel env.",
+    );
+  }
+  return "care-camp-default-secret";
 }
 
 export function hashPassword(password) {

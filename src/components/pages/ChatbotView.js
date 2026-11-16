@@ -1,4 +1,5 @@
 "use client";
+import { readJson } from "@/lib/json";
 
 import { useCallback, useEffect, useState } from "react";
 import InboxMerged from "@/components/pages/InboxMerged";
@@ -11,14 +12,14 @@ export default function ChatbotPage() {
 
   const loadTele = useCallback(async () => {
     const res = await fetch("/api/care-camp/telegram", { cache: "no-store" });
-    const data = await res.json();
+    const data = await readJson(res);
     if (data.ok)
       setTele({ botToken: data.telegram.botToken, chatId: data.telegram.chatId });
   }, []);
 
   const loadLogs = useCallback(async () => {
     const res = await fetch("/api/care-camp/logs?limit=100", { cache: "no-store" });
-    const data = await res.json();
+    const data = await readJson(res);
     if (data.ok !== false) setLogs(data.data || []);
   }, []);
 
@@ -33,7 +34,7 @@ export default function ChatbotPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "save", ...tele }),
     });
-    const data = await res.json();
+    const data = await readJson(res);
     setMsg(
       data.ok
         ? { type: "green", text: "💾 Đã lưu cấu hình Telegram của bạn" }
@@ -48,7 +49,7 @@ export default function ChatbotPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "test" }),
     });
-    const data = await res.json();
+    const data = await readJson(res);
     setMsg(
       data.ok
         ? { type: "green", text: "✅ Đã gửi tin nhắn thử thành công" }

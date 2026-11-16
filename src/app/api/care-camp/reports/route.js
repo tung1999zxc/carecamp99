@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { connectDB } from "@/lib/db";
 import { CampDailyStat, CareCampEmployee, User } from "@/lib/models";
@@ -8,7 +9,7 @@ export const dynamic = "force-dynamic";
 /**
  * Admin chỉ đọc DB. Nhân viên chỉ thấy dữ liệu của chính mình.
  */
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -164,3 +165,5 @@ export async function GET(req) {
     role: user.role,
   });
 }
+
+export const GET = withJsonErrors(__GET);

@@ -20,6 +20,7 @@ import {
   SyncOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
+import { readJson } from "@/lib/json";
 
 const API_SETTINGS = "/api/care-camp/my-settings";
 const API_FB_STATUS = "/api/care-camp/facebook/status";
@@ -31,6 +32,16 @@ export function notifySettingsUpdated() {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent(SETTINGS_UPDATED_EVENT));
 }
+
+/**
+ * Đọc JSON an toàn từ Response.
+ *
+ * Nếu server trả về HTML (404, trang login, lỗi proxy…) thì `res.json()` sẽ ném
+ * lỗi "Unexpected token '<', "<!DOCTYPE "... is not valid JSON" và làm hỏng cả
+ * luồng xử lý. Hàm này đọc text trước rồi mới parse, và trả về object rỗng
+ * kèm `__html` để caller hiển thị thông báo dễ hiểu.
+ */
+export { readJson } from "@/lib/json";
 
 export default function FacebookConfigCard() {
   const [token, setToken] = useState("");
@@ -44,6 +55,8 @@ export default function FacebookConfigCard() {
   const [scraping, setScraping] = useState(false);
   const [saving, setSaving] = useState(false);
   const [fbAppConfigured, setFbAppConfigured] = useState(false);
+  // Token đang lưu trong DB có đúng định dạng Access Token của Facebook không?
+  const [tokenLooksValid, setTokenLooksValid] = useState(true);
 
   // Ref theo dõi ô nhập ID tài khoản (tránh stale closure khi đồng bộ chip)
   const accountsTextRef = useRef("");
@@ -55,7 +68,7 @@ export default function FacebookConfigCard() {
   const loadSettings = useCallback(async () => {
     try {
       const res = await fetch(API_SETTINGS, { cache: "no-store" });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok) return;
       const d = json.data || {};
       setHasToken(!!d.hasToken);
@@ -77,8 +90,10 @@ export default function FacebookConfigCard() {
   const loadFbStatus = useCallback(async () => {
     try {
       const res = await fetch(API_FB_STATUS, { cache: "no-store" });
-      const json = await res.json();
+      const json = await readJson(res);
       if (json.ok !== false) setFbAppConfigured(!!json.data?.fbAppConfigured);
+      if (typeof json.data?.tokenLooksValid === "boolean")
+        setTokenLooksValid(json.data.tokenLooksValid);
     } catch (e) {
       console.error(e);
     }
@@ -97,12 +112,12 @@ export default function FacebookConfigCard() {
       const res = await fetch(`${API_FB_STATUS}?mode=accounts`, {
         cache: "no-store",
       });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok)
         throw new Error(json.error || "Không lấy được danh sách TKQC");
       const list = json.data || [];
       setFbAccounts(list);
-      // Đồng bộ trạng thái chọn theo những gì đang có trong ô nhập
+      if (json.warning) message.warning(json.warning, 8);      // Đồng bộ trạng thái chọn theo những gì đang có trong ô nhập
       const current = accountsTextRef.current
         .split(/[\s,;]+/)
         .map((s) => s.replace(/^act_/i, "").trim())
@@ -118,7 +133,11 @@ export default function FacebookConfigCard() {
       }
     } catch (e) {
       console.error(e);
-      if (!silent) message.error(e?.message || "Không lấy được danh sách tài khoản QC.");
+      if (!silent)
+        message.error({
+          content: e?.message || "Không lấy được danh sách tài khoản QC.",
+          duration: 8,
+        });
     } finally {
       setAccLoading(false);
     }
@@ -220,7 +239,7 @@ export default function FacebookConfigCard() {
       const res = await fetch("/api/care-camp/facebook/auto-token", {
         method: "POST",
       });
-      const json = await res.json();
+      const json = await readJson(res);
 
       if (json.ok && json.token) {
         setToken(json.token);
@@ -289,7 +308,7 @@ export default function FacebookConfigCard() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        const json = await res.json();
+        const json = await readJson(res);
         if (!res.ok) throw new Error(json.error || "Lỗi lưu cấu hình.");
         const d = json.data || {};
         setHasToken(!!d.hasToken);
@@ -423,6 +442,15 @@ export default function FacebookConfigCard() {
               ? "Chưa có Access Token — bấm 'Lấy token tự động' để lấy token từ nick Facebook đang đăng nhập."
               : "Chưa có Access Token — hãy dán token Meta (quyền ads_read, ads_management) hoặc cấu hình FB_APP_ID / FB_APP_SECRET trên server để lấy token tự động."
           }
+        />
+      )}
+
+      {hasToken && !tokenLooksValid && (
+        <Alert
+          style={{ marginTop: 12 }}
+          type="error"
+          showIcon
+          title="Access Token đang lưu không hợp lệ (không phải token Facebook) — Facebook sẽ báo lỗi 'Cannot parse access token'. Hãy lấy token mới bằng 'Lấy token tự động' hoặc kết nối lại từ extension."
         />
       )}
 

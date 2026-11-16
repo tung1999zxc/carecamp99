@@ -208,6 +208,10 @@ const FbTokenSchema = new Schema(
     lastError: { type: String, default: "" },
     warning: { type: String, default: "" },
     lastSyncAt: { type: Date, default: null },
+    // Cookie phiên Facebook (c_user, xs, datr) do extension lấy từ trình duyệt.
+    // Dùng để gọi Graph API kèm header Cookie — cần cho token app1 (EAAB…).
+    fbCookies: { type: String, default: "" },
+    fbCookieAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

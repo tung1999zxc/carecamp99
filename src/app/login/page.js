@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { readJson } from "@/lib/json";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -27,7 +28,7 @@ export default function LoginPage() {
           ),
         }
       );
-      const data = await res.json();
+      const data = await readJson(res);
       if (!res.ok) {
         setError(data.error || "Lỗi");
         return;

@@ -7,6 +7,13 @@ import {
   User,
 } from "./models";
 import { GRAPH_BASE } from "./meta";
+import { buildCookieHeader, CHROME_UA, baseHeaders, resolveFbCookies } from "./metaFetch";
+import {
+  formatMetaError,
+  isLikelyMetaToken,
+  sanitizeMetaToken,
+} from "./metaToken";
+import { toObjectId } from "./objectId";
 
 const ZERO_DECIMAL = new Set([
   "VND", "JPY", "KRW", "CLP", "PYG", "VUV",
@@ -184,7 +191,7 @@ function toView(doc, groupName, holderName) {
   };
 }
 
-async function graphOnce(pathOrUrl, token, params = {}) {
+async function graphOnce(pathOrUrl, token, params = {}, cookies = "") {
   const absolute = /^https?:/i.test(pathOrUrl);
   const url = absolute
     ? new URL(pathOrUrl)
@@ -197,7 +204,17 @@ async function graphOnce(pathOrUrl, token, params = {}) {
     });
     url.searchParams.set("access_token", token);
   }
-  const res = await fetch(url.toString(), { cache: "no-store" });
+
+  // Token app1 (EAAB…) của Meta được kiểm tra ở tầng phiên đăng nhập:
+  // thiếu cookie `c_user`/`xs` thì Meta trả code 1 "Invalid request.".
+  const headers = baseHeaders(cookies);
+  if (!headers.Cookie) {
+    // Không truyền cookie → tra theo token trong DB.
+    const auto = buildCookieHeader(await resolveFbCookies("", token));
+    if (auto) headers.Cookie = auto;
+  }
+
+  const res = await fetch(url.toString(), { headers, cache: "no-store" });
   const data = await res.json();
   if (data?.error) {
     const err = new Error(data.error.message || "Lỗi Meta API");
@@ -213,7 +230,7 @@ function isFieldError(error) {
   return code === 100 || /unknown field|nonexisting field|tried accessing nonexisting field/i.test(message);
 }
 
-async function graphAll(path, token, params, cap = 400) {
+async function graphAll(path, token, params, cap = 400, cookies = "") {
   const fieldSets = params.fieldSets || [params.fields];
   let last;
   for (const fields of fieldSets) {
@@ -224,12 +241,12 @@ async function graphAll(path, token, params, cap = 400) {
         fields,
         fieldSets: undefined,
         limit: params.limit || 50,
-      });
+      }, cookies);
       rows.push(...(page.data || []));
       let guard = 0;
       while (page?.paging?.next && rows.length < cap && guard < 20) {
         guard += 1;
-        page = await graphOnce(page.paging.next, token);
+        page = await graphOnce(page.paging.next, token, {}, cookies);
         rows.push(...(page.data || []));
       }
       return rows.slice(0, cap);
@@ -300,6 +317,9 @@ export async function ensureLegacyToken(ownerKey) {
   const accessToken = String(emp?.accessToken || "").trim();
   if (!accessToken) return null;
 
+  // Không tạo bản ghi token từ giá trị rác (mật khẩu, "123456", ...)
+  if (!isLikelyMetaToken(accessToken)) return null;
+
   let row = await FbToken.findOne({ ownerKey, accessToken });
   if (!row) {
     await FbToken.updateMany({ ownerKey, isPrimary: true }, { $set: { isPrimary: false } });
@@ -320,7 +340,6 @@ export async function ensureLegacyToken(ownerKey) {
   }
   return row;
 }
-
 async function setPrimaryToken(row) {
   await FbToken.updateMany({ ownerKey: row.ownerKey }, { $set: { isPrimary: false } });
   row.isPrimary = true;
@@ -334,7 +353,6 @@ async function setPrimaryToken(row) {
     { upsert: true }
   );
 }
-
 export async function accountTokenMap(ownerKey) {
   await connectDB();
   const profiles = await AdAccountProfile.find({
@@ -346,7 +364,15 @@ export async function accountTokenMap(ownerKey) {
     .lean();
   const tokenIds = [...new Set(profiles.map((row) => row.tokenId).filter(Boolean))];
   if (!tokenIds.length) return new Map();
-  const tokens = await FbToken.find({ _id: { $in: tokenIds } }).select("accessToken").lean();
+
+  // `tokenId` lưu dạng STRING trong DB, còn `FbToken._id` là ObjectId.
+  // Mongoose KHÔNG tự cast string → ObjectId trong `$in`, nên phải tự ép.
+  const tokens = await FbToken.find({
+    _id: { $in: tokenIds.map((id) => toObjectId(id)).filter(Boolean) },
+  })
+    .select("accessToken")
+    .lean();
+
   const byId = new Map(tokens.map((row) => [String(row._id), row.accessToken]));
   const map = new Map();
   for (const row of profiles) {
@@ -378,8 +404,10 @@ export async function resolveAccountToken(ownerKey, accountId) {
 export async function syncToken(row) {
   const token = row.accessToken;
   let me;
+  // Cookie phiên Facebook do extension lấy giúp — cần cho token app1 (EAAB…).
+  const cookies = row.fbCookies || "";
   try {
-    me = await graphOnce("me", token, { fields: "id,name" });
+    me = await graphOnce("me", token, { fields: "id,name" }, cookies);
   } catch (e) {
     row.lastError = e.message || "Token không dùng được";
     row.lastSyncAt = new Date();
@@ -401,7 +429,7 @@ export async function syncToken(row) {
 
   let businesses = [];
   try {
-    businesses = await graphAll("me/businesses", token, { fields: "id,name", limit: 50 }, 80);
+    businesses = await graphAll("me/businesses", token, { fields: "id,name", limit: 50 }, 80, cookies);
   } catch (e) {
     warnings.push(`Không đọc được Business Manager: ${e.message}`);
   }
@@ -416,7 +444,8 @@ export async function syncToken(row) {
           `${bm.id}/${edge}`,
           token,
           { fieldSets: FIELD_SETS, limit: 50 },
-          400
+          400,
+          cookies
         );
         take(nodes, { bmId: bm.id, bmName: bm.name || "", relation });
       } catch (e) {
@@ -430,7 +459,8 @@ export async function syncToken(row) {
       "me/adaccounts",
       token,
       { fieldSets: FIELD_SETS, limit: 100 },
-      400
+      400,
+      cookies
     );
     take(nodes, { relation: "direct" });
   } catch (e) {
@@ -499,13 +529,20 @@ export async function syncToken(row) {
 }
 
 export async function addToken(ownerKey, { label, accessToken, makePrimary }) {
-  const token = String(accessToken || "").trim();
-  if (token.length < 20) throw new Error("Token không hợp lệ.");
+  const token = sanitizeMetaToken(accessToken);
+  if (!isLikelyMetaToken(token)) {
+    throw new Error(
+      "Token không hợp lệ: định dạng không giống Access Token của Facebook (phải bắt đầu bằng EAA… và dài >= 40 ký tự)."
+    );
+  }
   let me;
   try {
     me = await graphOnce("me", token, { fields: "id,name" });
   } catch (e) {
-    throw new Error(e.message || "Facebook không nhận token này.");
+    const code = e?.metaError?.code;
+    throw new Error(
+      `${formatMetaError(e?.metaError?.message || e.message, code, "verify")}`
+    );
   }
 
   await connectDB();

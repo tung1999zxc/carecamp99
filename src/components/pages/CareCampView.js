@@ -33,6 +33,7 @@ import {
 } from "@ant-design/icons";
 import { useRouter } from "next/navigation";
 import { SETTINGS_UPDATED_EVENT } from "@/components/FacebookConfigCard";
+import { readJson } from "@/lib/json";
 
 const money = (n) => Number(n || 0).toLocaleString("vi-VN");
 
@@ -147,7 +148,7 @@ export default function CareCampPage() {
   const loadSettings = useCallback(async () => {
     try {
       const res = await fetch(API_SETTINGS, { cache: "no-store" });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok) return;
       const d = json.data || {};
       setMaxSpend(d.maxSpend ?? 10000);
@@ -180,7 +181,7 @@ export default function CareCampPage() {
   const loadAdGroups = useCallback(async () => {
     try {
       const res = await fetch("/api/ad-accounts?scope=picker", { cache: "no-store" });
-      const json = await res.json();
+      const json = await readJson(res);
       if (res.ok) setAdGroups(json.groups || []);
     } catch {
       /* nhóm là tuỳ chọn */
@@ -196,7 +197,7 @@ export default function CareCampPage() {
     if (!groupId) return;
     try {
       const res = await fetch("/api/ad-accounts?scope=picker", { cache: "no-store" });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok || json.ok === false) throw new Error(json.error || "Không tải được nhóm");
       setAdGroups(json.groups || []);
       const ids = (json.accounts || [])
@@ -216,7 +217,7 @@ export default function CareCampPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ accounts: ids.map((id) => ({ id, name: id })) }),
       });
-      const saved = await save.json();
+      const saved = await readJson(save);
       if (!save.ok) throw new Error(saved.error || "Không lưu được tài khoản của nhóm");
       message.success(`Đã chọn ${ids.length} tài khoản trong nhóm. Bấm Tải nhóm đang chạy để quét.`);
     } catch (e) {
@@ -250,14 +251,26 @@ export default function CareCampPage() {
           `${API_ADSETS}?ids=${encodeURIComponent(ids.join(","))}&type=adsets${freshQs}`,
           { cache: "no-store" },
         );
-        const json = await res.json();
+        const json = await readJson(res);
         if (!res.ok) throw new Error(json.error || "Lỗi tải danh sách nhóm.");
         const flat = flattenAdsets(json.data);
         setRows(flat);
         if (!silent) {
-          message.success(
-            `Đã tải ${flat.length} nhóm đang chạy (${flat.filter((r) => r.delivering).length} nhóm đang phân phối). Báo cáo hôm nay đã được lưu tự động.`,
-          );
+          // Báo rõ lỗi Meta nếu có tài khoản đọc lỗi — tránh báo "0 nhóm"
+          // một cách gây hiểu nhầm rằng tài khoản không có nhóm nào chạy.
+          const failed = (json.data || []).filter((acc) => acc?.error);
+          if (failed.length) {
+            const first = failed[0];
+            message.error(
+              `Không đọc được ${failed.length}/${(json.data || []).length} tài khoản: ` +
+                `${first.accountName || first.accountId || ""} — ${first.error}` +
+                (failed.length > 1 ? " (xem log để biết chi tiết)" : ""),
+            );
+          } else {
+            message.success(
+              `Đã tải ${flat.length} nhóm đang chạy (${flat.filter((r) => r.delivering).length} nhóm đang phân phối). Báo cáo hôm nay đã được lưu tự động.`,
+            );
+          }
         }
       } catch (e) {
         console.error(e);
@@ -274,7 +287,7 @@ export default function CareCampPage() {
     setLogsLoading(true);
     try {
       const res = await fetch(`${API_LOGS}?limit=100`, { cache: "no-store" });
-      const json = await res.json();
+      const json = await readJson(res);
       setLogs(json.data || []);
     } catch (e) {
       console.error(e);
@@ -291,7 +304,7 @@ export default function CareCampPage() {
   const loadAutoPaused = useCallback(async (silent = false) => {
     try {
       const res = await fetch(API_AUTO_PAUSED, { cache: "no-store" });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok) throw new Error(json.error || "Lỗi tải danh sách nhóm đã tắt.");
       setAutoPaused(json.data?.autoPaused || []);
     } catch (e) {
@@ -309,7 +322,7 @@ export default function CareCampPage() {
     setAutoPausedLoading(true);
     try {
       const res = await fetch(API_AUTO_PAUSED, { method: "POST" });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok) throw new Error(json.error || "Lỗi khi quét bật lại.");
       const resumed = (json.actions || []).filter((a) => a.type === "resume");
       const errors = (json.actions || []).filter((a) => a.type === "error");
@@ -366,7 +379,7 @@ export default function CareCampPage() {
         : "";
       // Một request. Server dùng snapshot 50 giây nên cron cùng phút không gọi thêm Meta.
       const res = await fetch(`${API_CHECK}${qs}`, { cache: "no-store" });
-      const data = await res.json();
+      const data = await readJson(res);
       if (!res.ok) throw new Error(data.error || "Lỗi khi quét.");
       const flat = flattenAdsets(data.data);
       if (flat.length) setRows(flat);
@@ -438,7 +451,7 @@ export default function CareCampPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        const json = await res.json();
+        const json = await readJson(res);
         if (!res.ok) throw new Error(json.error || "Lỗi lưu cấu hình.");
         const d = json.data || {};
         setHasToken(!!d.hasToken);
@@ -542,7 +555,7 @@ export default function CareCampPage() {
       const qs = new URLSearchParams({ fresh: "1" });
       if (ids.length) qs.set("ids", ids.join(","));
       const res = await fetch(`${API_CHECK}?${qs}`, { cache: "no-store" });
-      const data = await res.json();
+      const data = await readJson(res);
       if (!res.ok) throw new Error(data.error || "Lỗi khi quét.");
       const flat = flattenAdsets(data.data);
       if (flat.length) setRows(flat);
@@ -584,7 +597,7 @@ export default function CareCampPage() {
             metrics: row.metrics,
           }),
         });
-        const json = await res.json();
+        const json = await readJson(res);
         if (!res.ok) throw new Error(json.error || "Lỗi thao tác.");
         if (action === "pause") {
           // Nhóm đã tắt -> không còn ở bảng "đang được giám sát".
@@ -615,7 +628,7 @@ export default function CareCampPage() {
           action: "pause",
         }),
       });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok) throw new Error(json.error || "Lỗi tắt chiến dịch.");
       message.success(`Đã tắt chiến dịch "${row.campaignName}".`);
     } catch (e) {
@@ -1731,22 +1744,8 @@ export default function CareCampPage() {
           marginBottom: 14,
         }}
       >
-        <div>
-          <h2
-            style={{
-              margin: 0,
-              color: "#0f172a",
-              fontSize: 20,
-              fontWeight: 800,
-            }}
-          >
-            🎯 Care Camp — Chăm sóc &amp; Tự Động Tắt Chiến Dịch
-          </h2>
-          <div style={{ fontSize: 12, color: "#64748b", marginTop: 4 }}>
-            Theo dõi chỉ số nhóm quảng cáo, tự động tắt khi vượt ngưỡng tiền /
-            giá / CPM.
-          </div>
-        </div>
+       
+      
         <Segmented
           value={tab}
           onChange={setTab}
@@ -1761,45 +1760,47 @@ export default function CareCampPage() {
         />
       </div>
 
-      {/* Thẻ tổng quan */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
-          gap: 10,
-          marginBottom: 14,
-        }}
-      >
-        {statCards.map((c) => (
-          <div
-            key={c.label}
-            style={{
-              background: "#fff",
-              border: "1px solid #e2e8f0",
-              borderRadius: 12,
-              padding: "12px 14px",
-            }}
-          >
-            <div style={{ fontSize: 11, color: "#64748b", fontWeight: 700 }}>
-              {c.label}
-            </div>
+      {/* Thẻ tổng quan — chỉ hiển thị ở tab "📊 Bảng Chỉ Số" */}
+      {tab === "metrics" && (
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
+            gap: 10,
+            marginBottom: 14,
+          }}
+        >
+          {statCards.map((c) => (
             <div
+              key={c.label}
               style={{
-                fontSize: 22,
-                fontWeight: 800,
-                color: c.color,
-                fontFamily: "monospace",
-                marginTop: 4,
+                background: "#fff",
+                border: "1px solid #e2e8f0",
+                borderRadius: 12,
+                padding: "12px 14px",
               }}
             >
-              {c.value}
+              <div style={{ fontSize: 11, color: "#64748b", fontWeight: 700 }}>
+                {c.label}
+              </div>
+              <div
+                style={{
+                  fontSize: 22,
+                  fontWeight: 800,
+                  color: c.color,
+                  fontFamily: "monospace",
+                  marginTop: 4,
+                }}
+              >
+                {c.value}
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
 
       {/* Thanh cấu hình nhanh — cấu hình token/tài khoản đã chuyển sang mục Cấu Hình */}
-      <div
+      {/* <div
         style={{
           background: "#fff",
           border: "1px solid #e2e8f0",
@@ -1869,7 +1870,7 @@ export default function CareCampPage() {
             Tải nhóm đang chạy
           </Button>
         </Tooltip>
-      </div>
+      </div> */}
 
       {/* Nội dung theo tab */}
       {tab === "metrics" ? (
@@ -1903,14 +1904,29 @@ export default function CareCampPage() {
             </span>
             <div style={{ flex: 1 }} />
             <Button
-              type="primary"
-              icon={<ThunderboltOutlined />}
-              disabled={!running}
-              loading={checking}
-              onClick={runCheck}
+                type="primary"
+                icon={<ReloadOutlined />}
+                loading={loading}
+                onClick={() => loadAdsets(false)}
+              >
+                Tải danh sách nhóm
+              </Button>
+            <Tooltip
+              title={
+                running
+                  ? "Quét ngay và tắt các nhóm đang giám sát vượt ngưỡng."
+                  : "Quét ngay để xem chỉ số. Muốn TẮT nhóm vượt ngưỡng, hãy bật giám sát trước (tab ✂️ Tự Động Tắt Nhóm)."
+              }
             >
-              Quét &amp; tắt ngay
-            </Button>
+              <Button
+                type="primary"
+                icon={<ThunderboltOutlined />}
+                loading={checking}
+                onClick={runCheck}
+              >
+                Quét &amp; tắt ngay
+              </Button>
+            </Tooltip>
           </div>
 
           <Table
@@ -1963,7 +1979,6 @@ export default function CareCampPage() {
             <Button
               type="primary"
               icon={<ThunderboltOutlined />}
-              disabled={!running}
               loading={checking}
               onClick={runCheck}
             >
@@ -1992,21 +2007,7 @@ export default function CareCampPage() {
             />
           )}
 
-          <div
-            style={{
-              marginTop: 12,
-              fontSize: 11,
-              color: "#475569",
-              background: "#f0f9ff",
-              border: "1px dashed #bae6fd",
-              borderRadius: 8,
-              padding: 10,
-            }}
-          >
-            💡 Bảng này liệt kê riêng <b>các nhóm đang được giám sát</b>. Nhóm bị
-            tắt tự động sẽ không còn xuất hiện sau khi quét. Bấm 🗑 để{" "}
-            <b>bỏ giám sát</b> một nhóm mà không cần dừng toàn bộ.
-          </div>
+          
 
           {/* ============ BẢNG NHÓM ĐÃ TẮT TỰ ĐỘNG ============ */}
           <div
@@ -2247,23 +2248,9 @@ export default function CareCampPage() {
                 🚀 Lưu &amp; bắt đầu giám sát (
                 {candidateKeys.length || selectedKeys.length} nhóm)
               </Button>
-              <Button danger loading={saving} onClick={stopMonitoring}>
-                🛑 Dừng giám sát
-              </Button>
-              <Button
-                icon={<ReloadOutlined />}
-                loading={checking}
-                onClick={runCheck}
-                disabled={!running}
-              >
-                ♻️ Quét ngay
-              </Button>
-              <Tag
-                color={running ? "green" : "default"}
-                style={{ padding: "4px 10px" }}
-              >
-                Trạng thái: {running ? "ĐANG GIÁM SÁT" : "ĐÃ DỪNG"}
-              </Tag>
+              
+            
+              
               <span style={{ fontSize: 12, color: "#334155" }}>
                 <Switch
                   size="small"
@@ -2284,21 +2271,7 @@ export default function CareCampPage() {
               )}
             </Space>
 
-            <div
-              style={{
-                marginTop: 12,
-                fontSize: 11,
-                color: "#475569",
-                background: "#fffbeb",
-                border: "1px dashed #fcd34d",
-                borderRadius: 8,
-                padding: 10,
-              }}
-            >
-              ⏱️ <b>Tự động chạy nền:</b> khi đang giám sát, trang và cron dùng chung
-              một lần đọc Facebook mỗi 50 giây. Bấm &quot;Làm mới chỉ số&quot; hoặc
-              &quot;Quét &amp; tắt ngay&quot; thì mới đọc mới.
-            </div>
+           
           </div>
 
           {/* Bảng nhóm đang chạy — chọn giám sát ngay cả nhóm mới chưa tiêu tiền */}
@@ -2387,23 +2360,7 @@ export default function CareCampPage() {
               />
             )}
 
-            <div
-              style={{
-                marginTop: 12,
-                fontSize: 11,
-                color: "#475569",
-                background: "#f0f9ff",
-                border: "1px dashed #bae6fd",
-                borderRadius: 8,
-                padding: 10,
-              }}
-            >
-              💡 Bảng này liệt kê <b>TẤT CẢ nhóm ACTIVE</b> của tài khoản QC —
-              kể cả nhóm mới vừa bật <b>chưa tiêu tiền</b>. Tick vào các nhóm
-              cần giám sát rồi bấm <b>"Lưu &amp; bắt đầu giám sát"</b> ở trên.
-              Cột <b>"Ngưỡng riêng"</b> cho phép đặt tiền / giá / CPM riêng cho
-              từng nhóm (bỏ trống = dùng quy tắc chung).
-            </div>
+           
           </div>
 
           {/* Bảng log */}

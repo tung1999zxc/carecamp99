@@ -7,11 +7,12 @@ import {
   saveEmployeeSettings,
   syncAdsetConfigs,
 } from "@/lib/careCampService";
+import { withJsonErrors } from "@/lib/apiHandler";
 
 export const dynamic = "force-dynamic";
 
 /** GET — cấu hình của nhân viên đang đăng nhập (token đã che) */
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -28,7 +29,7 @@ export async function GET(req) {
 }
 
 /** PUT — lưu cấu hình của nhân viên đang đăng nhập */
-export async function PUT(req) {
+async function __PUT(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -55,7 +56,15 @@ export async function PUT(req) {
     if (typeof body[k] === "boolean") patch[k] = body[k];
   });
 
-  const saved = await saveEmployeeSettings(ctx.ownerKey, patch);
+  let saved;
+  try {
+    saved = await saveEmployeeSettings(ctx.ownerKey, patch);
+  } catch (e) {
+    return NextResponse.json(
+      { error: e?.message || "Lỗi lưu cấu hình." },
+      { status: 400 }
+    );
+  }
 
   // Đồng bộ cấu hình riêng từng nhóm (dùng cho trang Cấu hình)
   if (patch.monitored !== undefined) {
@@ -73,7 +82,7 @@ export async function PUT(req) {
 }
 
 /** DELETE — xoá cấu hình + snapshot của nhân viên đang đăng nhập */
-export async function DELETE(req) {
+async function __DELETE(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -90,3 +99,7 @@ export async function DELETE(req) {
 
   return NextResponse.json({ message: "Đã xoá cấu hình của nhân viên" });
 }
+
+export const GET = withJsonErrors(__GET);
+export const PUT = withJsonErrors(__PUT);
+export const DELETE = withJsonErrors(__DELETE);

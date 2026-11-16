@@ -1,4 +1,5 @@
 import { connectDB } from "@/lib/db";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { User, CareCampEmployee } from "@/lib/models";
 import { exchangeCodeForToken, getRedirectUri } from "@/lib/facebookAuth";
 import { handleFacebookCallback } from "@/lib/facebookCallback";
@@ -10,7 +11,7 @@ export const dynamic = "force-dynamic";
  *   Luồng OAuth full-page (dùng khi vào trực tiếp từ trang Cài Đặt).
  *   Dùng chung logic với /api/care-camp/facebook/callback.
  */
-export async function GET(req) {
+async function __GET(req) {
   const redirectUri = getRedirectUri(req);
 
   return handleFacebookCallback(req, {
@@ -47,3 +48,5 @@ export async function GET(req) {
     },
   });
 }
+
+export const GET = withJsonErrors(__GET);

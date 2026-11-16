@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models";
@@ -6,7 +7,7 @@ import { sendTelegram } from "@/lib/telegram";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -24,7 +25,7 @@ export async function GET(req) {
   });
 }
 
-export async function POST(req) {
+async function __POST(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -51,3 +52,6 @@ export async function POST(req) {
 
   return NextResponse.json({ error: "Action không hợp lệ" }, { status: 400 });
 }
+
+export const GET = withJsonErrors(__GET);
+export const POST = withJsonErrors(__POST);

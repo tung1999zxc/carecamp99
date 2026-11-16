@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import {
@@ -22,7 +23,7 @@ export const maxDuration = 300;
  * scanEmployee giữ một lần đọc Graph và một lần tắt nhóm mỗi 50 giây
  * cho mỗi tài khoản, dùng chung giữa cron và mọi tab.
  */
-export async function GET(req) {
+async function __GET(req) {
   const url = new URL(req.url);
   const cronSecret = (process.env.CRON_SECRET || "").trim();
   const authHeader = (req.headers.get("authorization") || "").replace(
@@ -86,6 +87,21 @@ export async function GET(req) {
       const result = await scanEmployee(settings, { force: false });
       if (!result.skipped) checked += 1;
       actions.push(...(result.actions || []));
+    } catch (e) {
+      // Cron chạy vô hạn — nếu nhân viên hết hạn token/cookie thì mỗi phút
+      // lại lỗi im lặng. Ghi log rõ để admin thấy và xử lý.
+      console.error(
+        `[cron] Quét lỗi cho ${settings.ownerKey}: ${e?.message || e}`,
+      );
+      actions.push({
+        ownerKey: settings.ownerKey,
+        employeeName: settings.employeeName,
+        type: "error",
+        message:
+          `Cron không quét được nhân viên "${settings.ownerName || settings.ownerKey}": ` +
+          `${e?.message || "Lỗi không xác định"}. ` +
+          `Kiểm tra lại token + cookie phiên Facebook (token EAAB cần cookie c_user/xs).`,
+      });
     } finally {
       releaseScanLock(settings.ownerKey);
     }
@@ -98,3 +114,5 @@ export async function GET(req) {
     actions,
   });
 }
+
+export const GET = withJsonErrors(__GET);

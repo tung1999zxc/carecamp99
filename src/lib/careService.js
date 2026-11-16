@@ -74,6 +74,7 @@ export async function syncSnapshots({ ownerKey, employeeName, token, accountIds 
     accountIds,
     token,
     status: null,
+    ownerKey,
   });
   const date = todayKey();
 
@@ -231,7 +232,10 @@ export async function runAutoPause({ ownerKey, employeeName, token, accountIds, 
     const priceBreached = !metric.hasData || metric.value > limitPrice;
     if (row.spend > limitSpend && priceBreached && row.cpm > limitCpm) {
       try {
-        await setAdsetStatus(row.adsetId, token, "PAUSED");
+        await setAdsetStatus(row.adsetId, token, "PAUSED", undefined, {
+          ownerKey,
+          token,
+        });
         settings.adsetIds = (settings.adsetIds || []).filter((id) => id !== row.adsetId);
         await settings.save();
         await CampDailyStat.updateOne(

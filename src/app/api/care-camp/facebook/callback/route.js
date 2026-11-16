@@ -1,8 +1,10 @@
 import { connectDB } from "@/lib/db";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { User, CareCampEmployee } from "@/lib/models";
 import { exchangeCodeForToken, getRedirectUri } from "@/lib/facebookAuth";
 import { handleFacebookCallback } from "@/lib/facebookCallback";
 import { GRAPH_BASE } from "@/lib/meta";
+import { baseHeaders, buildCookieHeader, resolveFbCookies } from "@/lib/metaFetch";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +18,10 @@ async function fetchAdAccounts(token) {
     );
     url.searchParams.set("limit", "200");
     url.searchParams.set("access_token", token);
-    const res = await fetch(url.toString(), { cache: "no-store" });
+    const res = await fetch(url.toString(), {
+      headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+      cache: "no-store",
+    });
     const data = await res.json();
     if (data?.error) return [];
     return (data.data || []).map((a) => ({
@@ -38,7 +43,7 @@ async function fetchAdAccounts(token) {
  *   - Lưu token vào careCampEmployees của nhân viên đang đăng nhập.
  *   - Nếu mở bằng popup → postMessage kết quả về cửa sổ cha rồi tự đóng.
  */
-export async function GET(req) {
+async function __GET(req) {
   const redirectUri = getRedirectUri(req);
 
   return handleFacebookCallback(req, {
@@ -79,3 +84,5 @@ export async function GET(req) {
     },
   });
 }
+
+export const GET = withJsonErrors(__GET);

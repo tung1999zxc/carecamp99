@@ -1,4 +1,5 @@
 "use client";
+import { readJson } from "@/lib/json";
 
 import { useEffect, useState } from "react";
 import FacebookConfigCard from "@/components/FacebookConfigCard";
@@ -11,7 +12,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     fetch("/api/care-camp/telegram", { cache: "no-store" })
-      .then((r) => r.json())
+      .then((r) => readJson(r))
       .then((d) => {
         if (d.ok) {
           setTele({ botToken: d.telegram.botToken, chatId: d.telegram.chatId });
@@ -19,7 +20,7 @@ export default function SettingsPage() {
         }
       });
     fetch("/api/care-camp/token-check?token=probe", { cache: "no-store" })
-      .then((r) => r.json())
+      .then((r) => readJson(r))
       .then((d) => d.redirectUri && setRedirectUri(d.redirectUri))
       .catch(() => {});
   }, []);
@@ -31,7 +32,7 @@ export default function SettingsPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "save", ...tele }),
     });
-    const data = await res.json();
+    const data = await readJson(res);
     setMsg(
       data.ok
         ? { type: "green", text: "💾 Đã lưu cấu hình" }
@@ -46,7 +47,7 @@ export default function SettingsPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "test" }),
     });
-    const data = await res.json();
+    const data = await readJson(res);
     setMsg(
       data.ok
         ? { type: "green", text: "✅ Đã gửi tin nhắn thử" }

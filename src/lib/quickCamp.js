@@ -4,6 +4,7 @@
  */
 
 import { GRAPH_BASE } from "./meta";
+import { baseHeaders, buildCookieHeader, resolveFbCookies } from "./metaFetch";
 import { listUserPages } from "./inboxService";
 import { getCachedAdAccounts, setCachedAdAccounts } from "./careCampCache";
 import { connectDB } from "./db";
@@ -149,13 +150,20 @@ export function explainMeta(err) {
   return msg;
 }
 
+/**
+ * Gọi Graph API — luôn kèm User-Agent Chrome + cookie phiên FB nếu có.
+ * Cookie lấy từ DB theo token (token app1 EAAB… bắt buộc cần cookie).
+ */
 async function graphGet(path, token, params = {}) {
   const url = new URL(`${GRAPH_BASE}/${String(path || "").replace(/^\//, "")}`);
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
   });
   url.searchParams.set("access_token", token);
-  const res = await fetch(url.toString(), { cache: "no-store" });
+  const res = await fetch(url.toString(), {
+    headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+    cache: "no-store",
+  });
   const data = await res.json().catch(() => ({}));
   if (data?.error) {
     const err = new Error(data.error.error_user_msg || data.error.message || "Lỗi Meta API");
@@ -174,7 +182,10 @@ async function graphPost(path, token, params) {
   body.set("access_token", token);
   const res = await fetch(`${GRAPH_BASE}/${String(path).replace(/^\//, "")}`, {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: {
+      ...baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
     body,
     cache: "no-store",
   });
@@ -191,7 +202,11 @@ async function graphDelete(id, token) {
   try {
     const url = new URL(`${GRAPH_BASE}/${id}`);
     url.searchParams.set("access_token", token);
-    const res = await fetch(url, { method: "DELETE", cache: "no-store" });
+    const res = await fetch(url, {
+      method: "DELETE",
+      headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+      cache: "no-store",
+    });
     const data = await res.json().catch(() => ({}));
     return !data?.error;
   } catch {

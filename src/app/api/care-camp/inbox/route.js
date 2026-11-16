@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import {
@@ -23,7 +24,7 @@ export const dynamic = "force-dynamic";
  *   ?mode=conversations      -> hội thoại gộp đã lưu trong DB
  *   ?conversationId=xxx      -> chi tiết 1 hội thoại
  */
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -90,7 +91,7 @@ export async function GET(req) {
  *   { action: "tag", conversationId, tags, mode } -> gắn / bỏ tag
  *   { action: "send", conversationId, text }      -> gửi tin nhắn trả lời
  */
-export async function POST(req) {
+async function __POST(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -154,3 +155,6 @@ export async function POST(req) {
     return NextResponse.json({ error: e?.message || "Lỗi xử lý" }, { status: 400 });
   }
 }
+
+export const GET = withJsonErrors(__GET);
+export const POST = withJsonErrors(__POST);

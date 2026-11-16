@@ -3,16 +3,17 @@
  */
 
 import { throttleMutation } from "./metaGuard";
+import {
+  baseHeaders,
+  buildCookieHeader,
+  resolveFbCookies,
+  GRAPH_VERSION,
+  GRAPH_BASE,
+} from "./metaFetch";
 
-/**
- * Version Graph API dùng cho MỌI lời gọi (đọc adsets, insights, bật/tắt).
- * Mặc định v20.0 — đúng version mà bản extension đang chạy ổn sử dụng
- * với App ID này. Có thể override bằng biến môi trường META_GRAPH_VERSION.
- */
-export const GRAPH_VERSION = process.env.META_GRAPH_VERSION || "v20.0";
-
-/** Base URL Graph API (không có dấu / ở cuối). */
-export const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
+// Re-export để các file khác import từ "./meta" như trước (không đổi API).
+export { GRAPH_VERSION, GRAPH_BASE };
+export { baseHeaders, buildCookieHeader, resolveFbCookies };
 
 /**
  * Meta Ads API giới hạn 1 lần MUTATION (bật/tắt/đổi budget) mỗi 30 giây
@@ -36,13 +37,30 @@ export function normalizeAccountIds(list) {
   return [...new Set(arr.map((s) => String(s).trim().replace(/[^\w]/g, "")).filter(Boolean).map((id) => (id.startsWith("act_") ? id : `act_${id}`)))];
 }
 
-async function graphGet(path, token, params = {}) {
+/**
+ * Gọi Graph API — mọi request đều có header chuẩn (User-Agent) và, nếu có,
+ * cookie phiên Facebook (bắt buộc với token app1 EAAB…).
+ *
+ * `opts.cookies` / `opts.ownerKey` cho phép gắn cookie.
+ */
+async function graphGet(path, token, params = {}, opts = {}) {
   const url = new URL(`${GRAPH_BASE}/${String(path).replace(/^\//, "")}`);
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null) url.searchParams.set(k, v);
   });
   url.searchParams.set("access_token", token);
-  const res = await fetch(url.toString(), { cache: "no-store" });
+
+  let cookieHeader = buildCookieHeader(opts.cookies);
+  if (!cookieHeader && opts.ownerKey) {
+    cookieHeader = buildCookieHeader(
+      await resolveFbCookies(opts.ownerKey, token)
+    );
+  }
+
+  const res = await fetch(url.toString(), {
+    headers: baseHeaders(cookieHeader),
+    cache: "no-store",
+  });
   const data = await res.json();
   if (data?.error) {
     const err = new Error(data.error.message || "Lỗi Meta API");
@@ -52,21 +70,26 @@ async function graphGet(path, token, params = {}) {
   return data;
 }
 
-export async function getAccountInfo(accountId, token) {
-  const data = await graphGet(accountId, token, {
-    fields: "name,balance,currency,account_id",
-  });
+export async function getAccountInfo(accountId, token, opts = {}) {
+  const data = await graphGet(
+    accountId,
+    token,
+    {
+      fields: "name,balance,currency,account_id",
+    },
+    opts
+  );
   return { id: accountId, name: data.name || accountId, balance: data.balance ?? 0, currency: data.currency };
 }
 
 /** Lấy toàn bộ adsets (mặc định đang chạy) kèm insights hôm nay */
-export async function fetchAdsets({ accountIds, token, datePreset = "today", status = "ACTIVE", limit = 500 }) {
+export async function fetchAdsets({ accountIds, token, datePreset = "today", status = "ACTIVE", limit = 500, cookies = "", ownerKey = "" }) {
   const results = [];
   const errors = [];
 
   for (const accountId of accountIds) {
     try {
-      const account = await getAccountInfo(accountId, token).catch(() => ({ id: accountId, name: accountId }));
+      const account = await getAccountInfo(accountId, token, { cookies, ownerKey }).catch(() => ({ id: accountId, name: accountId }));
 
       const filtering = status
         ? JSON.stringify([{ field: "effective_status", operator: "IN", value: [status] }])
@@ -84,11 +107,16 @@ export async function fetchAdsets({ accountIds, token, datePreset = "today", sta
         `insights.date_preset(${datePreset}){spend,actions,clicks,impressions,cpm,cpc,ctr,reach,frequency,inline_link_clicks,link_clicks}`,
       ].join(",");
 
-      let data = await graphGet(`${accountId}/adsets`, token, {
-        fields,
-        limit,
-        filtering,
-      });
+      let data = await graphGet(
+        `${accountId}/adsets`,
+        token,
+        {
+          fields,
+          limit,
+          filtering,
+        },
+        { cookies, ownerKey }
+      );
 
       const adsets = data.data || [];
       results.push(...adsets.map((a) => normalizeAdset(a, account)));
@@ -158,10 +186,28 @@ export function normalizeAdset(adset, account) {
  *
  * `accountId` (tuỳ chọn): dùng để throttle — đảm bảo 2 mutation cùng ad account
  * cách nhau tối thiểu 30s (đúng giới hạn Ads API của Meta).
+ *
+ * `opts.cookies` / `opts.ownerKey`: gắn cookie phiên Facebook (bắt buộc với
+ * token app1 EAAB…).
  */
-async function metaPost(url, body, label, accountId) {
+async function metaPost(url, body, label, accountId, opts = {}) {
   // Chặn mutation chồng nhau trên cùng ad account TRƯỚC khi gửi
   if (accountId) await throttleMutation(accountId);
+
+  let cookieHeader = buildCookieHeader(opts.cookies);
+  if (!cookieHeader && opts.ownerKey) {
+    cookieHeader = buildCookieHeader(
+      await resolveFbCookies(opts.ownerKey, opts.token || "")
+    );
+  }
+  if (!cookieHeader && opts.token) {
+    cookieHeader = buildCookieHeader(await resolveFbCookies("", opts.token));
+  }
+
+  const headers = {
+    ...baseHeaders(cookieHeader),
+    "Content-Type": "application/x-www-form-urlencoded",
+  };
 
   let lastErr = null;
   for (let attempt = 0; attempt <= MUTATION_MAX_RETRIES; attempt++) {
@@ -169,8 +215,9 @@ async function metaPost(url, body, label, accountId) {
     try {
       const res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        headers,
         body: body.toString(),
+        cache: "no-store",
       });
       data = await res.json();
     } catch (e) {
@@ -200,30 +247,30 @@ async function metaPost(url, body, label, accountId) {
 }
 
 /** Bật / tắt một nhóm quảng cáo */
-export async function setAdsetStatus(adsetId, token, status, accountId) {
+export async function setAdsetStatus(adsetId, token, status, accountId, opts = {}) {
   const url = `${GRAPH_BASE}/${adsetId}`;
   const body = new URLSearchParams({ status, access_token: token });
-  return metaPost(url, body, "thay đổi trạng thái nhóm", accountId);
+  return metaPost(url, body, "thay đổi trạng thái nhóm", accountId, { ...opts, token });
 }
 
 /** Bật / tắt toàn bộ nhóm của một chiến dịch */
-export async function setCampaignStatus(campaignId, token, status = "PAUSED", accountId) {
+export async function setCampaignStatus(campaignId, token, status = "PAUSED", accountId, opts = {}) {
   const url = `${GRAPH_BASE}/${campaignId}`;
   const body = new URLSearchParams({ status, access_token: token });
-  return metaPost(url, body, "thay đổi trạng thái chiến dịch", accountId);
+  return metaPost(url, body, "thay đổi trạng thái chiến dịch", accountId, { ...opts, token });
 }
 
 /** Tắt toàn bộ nhóm của một chiến dịch (alias giữ tương thích) */
-export async function pauseCampaign(campaignId, token, accountId) {
-  return setCampaignStatus(campaignId, token, "PAUSED", accountId);
+export async function pauseCampaign(campaignId, token, accountId, opts = {}) {
+  return setCampaignStatus(campaignId, token, "PAUSED", accountId, opts);
 }
 
 /** Đổi ngân sách ngày của nhóm (dùng cho tự nâng ngưỡng) */
-export async function updateDailyBudget(adsetId, token, amount, accountId) {
+export async function updateDailyBudget(adsetId, token, amount, accountId, opts = {}) {
   const url = `${GRAPH_BASE}/${adsetId}`;
   const body = new URLSearchParams({
     daily_budget: String(Math.round(amount)),
     access_token: token,
   });
-  return metaPost(url, body, "cập nhật ngân sách", accountId);
+  return metaPost(url, body, "cập nhật ngân sách", accountId, { ...opts, token });
 }

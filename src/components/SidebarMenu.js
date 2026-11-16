@@ -11,6 +11,8 @@ const MENU = [
   { href: "/care-camp/reports", icon: "📅", title: "Báo Cáo Care Camp" },
   { href: "/chatbot", icon: "💬", title: "Chat Bot" },
   { href: "/accounts", icon: "👤", title: "Tài Khoản" },
+  { href: "/ad-accounts", icon: "💼", title: "Tài Khoản QC" },
+  { href: "/extension", icon: "🔌", title: "Cầu Nối Extension" },
 ];
 
 export default function SidebarMenu({ user }) {

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getRedirectUri, getScopes } from "@/lib/facebookAuth";
 
@@ -13,7 +14,7 @@ const OAUTH_VERSION = process.env.FB_GRAPH_VERSION || "v20.0";
  *   - Redirect về /api/care-camp/facebook/callback?code=...&state=...
  *   - state được lưu trong cookie để chống CSRF.
  */
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -52,3 +53,5 @@ export async function GET(req) {
   });
   return res;
 }
+
+export const GET = withJsonErrors(__GET);

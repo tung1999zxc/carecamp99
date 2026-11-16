@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { readJson } from "@/lib/json";
 
 const FILTERS = [
   ["all", "Tất cả"],
@@ -82,7 +83,7 @@ export default function AdAccountsView() {
     setError("");
     try {
       const res = await fetch("/api/ad-accounts", { cache: "no-store" });
-      const data = await res.json();
+      const data = await readJson(res);
       if (!res.ok || data.ok === false) throw new Error(data.error || "Không tải được danh sách");
       apply(data);
     } catch (e) {
@@ -107,7 +108,7 @@ export default function AdAccountsView() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
-        const data = await res.json();
+        const data = await readJson(res);
         if (!res.ok || data.ok === false) throw new Error(data.error || "Không thực hiện được");
         apply(data);
         setNotice(data.message || "Đã lưu.");

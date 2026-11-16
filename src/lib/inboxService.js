@@ -8,6 +8,7 @@
 
 import { connectDB } from "./db";
 import { InboxConversation, InboxPage } from "./models";
+import { baseHeaders, buildCookieHeader, resolveFbCookies } from "./metaFetch";
 
 /**
  * Version Graph API cho phần hộp thư Messenger.
@@ -16,6 +17,8 @@ import { InboxConversation, InboxPage } from "./models";
  */
 const INBOX_GRAPH_VERSION = process.env.META_INBOX_GRAPH_VERSION || "v25.0";
 const INBOX_GRAPH_BASE = `https://graph.facebook.com/${INBOX_GRAPH_VERSION}`;
+
+
 
 const CONV_FIELDS =
   "id,updated_time,unread_count,participants{id,name},snippet";
@@ -75,7 +78,10 @@ async function graphGet(path, token, params = {}) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
   });
   url.searchParams.set("access_token", token);
-  const res = await fetch(url.toString(), { cache: "no-store" });
+  const res = await fetch(url.toString(), {
+    headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+    cache: "no-store",
+  });
   const data = await res.json().catch(() => ({}));
   if (data?.error) {
     const err = new Error(data.error.message || "Lỗi Meta API");
@@ -90,8 +96,12 @@ async function graphPost(path, token, body) {
   const params = new URLSearchParams({ ...body, access_token: token });
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: {
+      ...baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
     body: params.toString(),
+    cache: "no-store",
   });
   const data = await res.json().catch(() => ({}));
   if (data?.error) {

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import { connectDB } from "@/lib/db";
@@ -7,7 +8,7 @@ import { CampLog } from "@/lib/models";
 export const dynamic = "force-dynamic";
 
 /** GET /api/care-camp/logs?limit=100&date=YYYY-MM-DD&account=ID — nhật ký gần nhất của nhân viên đang đăng nhập */
-export async function GET(req) {
+async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -35,7 +36,7 @@ export async function GET(req) {
 }
 
 /** DELETE /api/care-camp/logs — xoá nhật ký của nhân viên đang đăng nhập */
-export async function DELETE(req) {
+async function __DELETE(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
@@ -45,3 +46,6 @@ export async function DELETE(req) {
 
   return NextResponse.json({ success: true, deleted: res.deletedCount });
 }
+
+export const GET = withJsonErrors(__GET);
+export const DELETE = withJsonErrors(__DELETE);

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import { getEmployeeSettings } from "@/lib/careCampService";
@@ -60,7 +61,7 @@ async function context(req) {
 }
 
 /** GET — tài khoản QC, Page và các camp vừa tạo */
-export async function GET(req) {
+async function __GET(req) {
   const bag = await context(req);
   if (bag.error) return bag.error;
   const { ctx, settings } = bag;
@@ -138,7 +139,7 @@ export async function GET(req) {
  *  { action: "resolve", url, pageId? }
  *  { action: "create", url, objectStoryId?, accountId, goal, dailyBudget, country, ageMin, ageMax, runNow, name }
  */
-export async function POST(req) {
+async function __POST(req) {
   const bag = await context(req);
   if (bag.error) return bag.error;
   const { ctx, settings } = bag;
@@ -199,3 +200,6 @@ export async function POST(req) {
     );
   }
 }
+
+export const GET = withJsonErrors(__GET);
+export const POST = withJsonErrors(__POST);
