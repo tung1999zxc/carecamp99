@@ -211,32 +211,75 @@ async function __POST(req) {
 
   // 1) Thử từng token cho tới khi Meta chấp nhận
   //    Token app1 (EAAB…) cần cookie phiên → gửi kèm `fbCookies` nếu có.
+  //
+  //    Ads Manager nhúng RẤT NHIỀU token EAAB của các app khác, phần lớn bị
+  //    Meta từ chối. Thử TUẦN TỰ từng token tốn ~350ms/lần (30 token =>
+  //    ~10-21s). Ở đây ta thử SONG SONG theo lô (6 token/lô) và dừng ngay
+  //    khi lô đầu tiên có token hợp lệ => rút ngắn còn ~2-3s.
+  //
+  //    Lưu ý: vẫn giữ đúng thứ tự ưu tiên — trong mỗi lô, token hợp lệ đầu
+  //    tiên (theo thứ tự candidates) là token được chọn.
   let me = {};
   let chosenToken = candidates[0] || "";
   let verifyError = "";
   let tokenApp = null;
   const checked = [];
 
-  for (const candidate of candidates.slice(0, 30)) {
-    const check = await verifyWithMeta(candidate, fbCookies);
-    const appInfo = check.ok ? await checkTokenApp(candidate, fbCookies) : { ok: false, appId: "" };
-    const isPowerEditor =
-      isPowerEditorToken(candidate) || appInfo.appId === POWER_EDITOR_APP_ID;
-    checked.push({
-      token: `${candidate.slice(0, 14)}…${candidate.slice(-4)}`,
-      ok: check.ok,
-      powerEditor: isPowerEditor,
-      appId: appInfo.appId || "",
-      error: check.ok ? "" : check.error,
-    });
-    if (check.ok) {
-      me = check.me || {};
-      chosenToken = candidate;
+  const VERIFY_BATCH = 6;
+  const pool = candidates.slice(0, 30);
+
+  for (let i = 0; i < pool.length; i += VERIFY_BATCH) {
+    const batch = pool.slice(i, i + VERIFY_BATCH);
+
+    // Chạy song song toàn bộ token trong lô.
+    const results = await Promise.all(
+      batch.map((candidate) => verifyWithMeta(candidate, fbCookies))
+    );
+
+    let hit = -1;
+    for (let j = 0; j < batch.length; j++) {
+      const check = results[j];
+      const candidate = batch[j];
+      if (check.ok) {
+        hit = j;
+        checked.push({
+          token: `${candidate.slice(0, 14)}…${candidate.slice(-4)}`,
+          ok: true,
+          powerEditor: isPowerEditorToken(candidate),
+          appId: "",
+          error: "",
+        });
+      } else {
+        checked.push({
+          token: `${candidate.slice(0, 14)}…${candidate.slice(-4)}`,
+          ok: false,
+          powerEditor: isPowerEditorToken(candidate),
+          appId: "",
+          error: check.error,
+        });
+        verifyError = check.error;
+      }
+    }
+
+    if (hit >= 0) {
+      chosenToken = batch[hit];
+      me = results[hit].me || {};
       verifyError = "";
-      tokenApp = appInfo;
+      // `debug_token` tốn thêm 1 lời gọi Graph nhưng chỉ cần cho token
+      // được chọn — không cần gọi cho từng token ứng viên.
+      tokenApp = await checkTokenApp(chosenToken, fbCookies);
+      // Cập nhật appId/powerEditor của token được chọn.
+      const chosenEntry = checked.find(
+        (c) => c.token === `${chosenToken.slice(0, 14)}…${chosenToken.slice(-4)}`
+      );
+      if (chosenEntry) {
+        chosenEntry.appId = tokenApp.appId || "";
+        chosenEntry.powerEditor =
+          isPowerEditorToken(chosenToken) ||
+          tokenApp.appId === POWER_EDITOR_APP_ID;
+      }
       break;
     }
-    verifyError = check.error;
   }
 
   const verified = !!me.id;
@@ -264,17 +307,28 @@ async function __POST(req) {
 
     if (chosenToken) {
       const count = await FbToken.countDocuments({ ownerKey });
-      const candidate = await FbToken.create({
-        ownerKey,
-        label: `Token chưa dùng được ${count + 1}`,
-        accessToken: chosenToken,
-        fbUserId: "",
-        fbUserName: "",
-        isPrimary: false,
-        fbCookies,
-        fbCookieAt: new Date(),
-        lastError: verifyError || "Meta không chấp nhận token này.",
-      });
+      // Dùng findOneAndUpdate thay vì create: token có thể đã tồn tại sẵn
+      // (index unique ownerKey+accessToken) -> create() ném E11000 và làm
+      // cả request 500.
+      const candidate = await FbToken.findOneAndUpdate(
+        { ownerKey, accessToken: chosenToken },
+        {
+          $set: {
+            lastError: verifyError || "Meta không chấp nhận token này.",
+            fbCookies,
+            fbCookieAt: new Date(),
+          },
+          $setOnInsert: {
+            ownerKey,
+            accessToken: chosenToken,
+            label: `Token chưa dùng được ${count + 1}`,
+            fbUserId: "",
+            fbUserName: "",
+            isPrimary: false,
+          },
+        },
+        { upsert: true, new: true }
+      );
 
       return extensionJson(
         {
@@ -312,34 +366,36 @@ async function __POST(req) {
   }
 
   // 2) LƯU NGAY vào fb_tokens (tạo mới hoặc dùng lại), đặt làm token chính
-  let row = await FbToken.findOne({ ownerKey, accessToken: chosenToken });
-  if (!row) {
-    const count = await FbToken.countDocuments({ ownerKey });
-    row = await FbToken.create({
-      ownerKey,
-      label:
-        (me.name ? `Power Editor · ${me.name}` : "Power Editor") +
-        (count > 0 ? ` ${count + 1}` : ""),
-      accessToken: chosenToken,
-      fbUserId: me.id || "",
-      fbUserName: me.name || "",
-      isPrimary: false,
-      fbCookies,
-      fbCookieAt: fbCookies ? new Date() : null,
-    });
-  } else {
-    if (me.name) {
-      row.label = row.label?.startsWith("Power Editor")
-        ? `Power Editor · ${me.name}`
-        : row.label;
-      row.fbUserId = me.id || row.fbUserId;
-      row.fbUserName = me.name || row.fbUserName;
-    }
-    if (fbCookies) {
-      row.fbCookies = fbCookies;
-      row.fbCookieAt = new Date();
-    }
-    row.lastError = "";
+  //    Dùng findOneAndUpdate + upsert để không bao giờ E11000 khi token đã tồn tại.
+  const count = await FbToken.countDocuments({ ownerKey });
+  const label =
+    (me.name ? `Power Editor · ${me.name}` : "Power Editor") +
+    (count > 0 ? ` ${count + 1}` : "");
+
+  let row = await FbToken.findOneAndUpdate(
+    { ownerKey, accessToken: chosenToken },
+    {
+      $set: {
+        fbUserId: me.id || "",
+        fbUserName: me.name || "",
+        lastError: "",
+        ...(fbCookies ? { fbCookies, fbCookieAt: new Date() } : {}),
+      },
+      $setOnInsert: {
+        ownerKey,
+        accessToken: chosenToken,
+        label,
+        isPrimary: false,
+        fbCookies,
+        fbCookieAt: fbCookies ? new Date() : null,
+      },
+    },
+    { upsert: true, new: true }
+  );
+
+  // Giữ nhãn "Power Editor · <tên>" nếu bản ghi đã tồn tại.
+  if (row && me.name && row.label?.startsWith("Power Editor")) {
+    row.label = `Power Editor · ${me.name}`;
     await row.save();
   }
   // Token từ extension luôn là token chính của nhân viên

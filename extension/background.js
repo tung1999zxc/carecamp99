@@ -212,36 +212,54 @@ async function grabFacebookCookies() {
  * Cách 1 (giống extension tham khảo): fetch Ads Manager NGAY TỪ service worker.
  * Chrome cho phép extension gửi cookie của site đã khai báo host_permissions.
  * Không cần mở tab Ads Manager.
+ *
+ * TỐI ƯU: fetch SONG SONG cả 3 nguồn thay vì tuần tự. Trước đây mỗi nguồn
+ * mất ~0.5-1.5s nên tổng ~2.5s; song song chỉ còn ~1.2s (chậm nhất trong 3).
+ * Ngoài ra thêm timeout 12s để không kẹt vô hạn nếu Facebook treo.
  */
 async function grabTokenDirectly() {
-  const attempts = [];
-  for (const source of TOKEN_SOURCES) {
-    try {
-      const res = await fetch(source, {
-        method: "GET",
-        credentials: "include",
-        headers: { Accept: "text/html" },
-      });
-      const html = await res.text();
-      const tokens = extractPowerEditorTokens(html);
-      attempts.push({
-        method: "direct",
-        url: source,
-        status: res.status,
-        len: html.length,
-        tokens: tokens.length,
-      });
-      if (tokens.length) {
-        return { ok: true, tokens, source, attempts };
+  const attemptIndex = new Map();
+
+  const results = await Promise.all(
+    TOKEN_SOURCES.map(async (source, idx) => {
+      const attempt = { method: "direct", url: source };
+      attemptIndex.set(source, idx);
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        let res;
+        try {
+          res = await fetch(source, {
+            method: "GET",
+            credentials: "include",
+            headers: { Accept: "text/html" },
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+        const html = await res.text();
+        const tokens = extractPowerEditorTokens(html);
+        attempt.status = res.status;
+        attempt.len = html.length;
+        attempt.tokens = tokens.length;
+        return { ok: tokens.length > 0, tokens, source, attempt };
+      } catch (e) {
+        attempt.error = String((e && e.message) || e);
+        return { ok: false, tokens: [], source, attempt };
       }
-    } catch (e) {
-      attempts.push({
-        method: "direct",
-        url: source,
-        error: String((e && e.message) || e),
-      });
-    }
-  }
+    })
+  );
+
+  // Giữ đúng thứ tự nguồn trong attempts (để dễ đọc log) và ưu tiên nguồn
+  // đầu tiên (adsmanager) khi nhiều nguồn cùng thành công.
+  const attempts = TOKEN_SOURCES.map((s) =>
+    results.find((r) => r.source === s)?.attempt
+  ).filter(Boolean);
+
+  const winner = results.find((r) => r.ok);
+  if (winner) return { ok: true, tokens: winner.tokens, source: winner.source, attempts };
+
   return { ok: false, error: "", attempts, tokens: [] };
 }
 
@@ -314,7 +332,7 @@ const FETCH_SCRIPT = (target) => {
   })();
 };
 
-async function waitForTabReady(tabId, timeoutMs = 40000) {
+async function waitForTabReady(tabId, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -355,7 +373,9 @@ async function injectAndRead(tabId, target) {
     };
   }
 
-  const end = Date.now() + 40000;
+  // Timeout đọc kết quả inject: 15s là đủ (script chạy ngay khi DOM sẵn sàng).
+  // Trước đây là 40s — mỗi nguồn mất tới 80s, x3 nguồn là 4 phút.
+  const end = Date.now() + 15000;
   while (Date.now() < end) {
     try {
       const res = await chrome.scripting.executeScript({
@@ -378,34 +398,25 @@ async function injectAndRead(tabId, target) {
 async function grabTokenViaTab() {
   const attempts = [];
 
-  for (const source of TOKEN_SOURCES) {
+  // Mở TẤT CẢ tab SONG SONG thay vì tuần tự. Trước đây mở 1 tab, chờ tới
+  // 15s load + 15s inject = 30s, rồi mới sang tab kế tiếp => tới 90s.
+  // Song song chỉ còn ~30s cho tất cả.
+  const jobs = TOKEN_SOURCES.map(async (source) => {
     let tab = null;
+    const attempt = { method: "tab", url: source };
     try {
       // active: false -> KHÔNG đóng popup extension (đóng popup = mất kênh message)
       tab = await chrome.tabs.create({ url: source, active: false });
       await waitForTabReady(tab.id);
 
       const result = await injectAndRead(tab.id, source);
-      attempts.push({
-        method: "tab",
-        url: source,
-        ok: !!result.ok,
-        error: result.error || "",
-        tokens: result.tokens?.length || 0,
-      });
-
-      if (result.ok) {
-        try {
-          await chrome.tabs.remove(tab.id);
-        } catch (e) {}
-        return { ok: true, tokens: result.tokens, source, attempts };
-      }
+      attempt.ok = !!result.ok;
+      attempt.error = result.error || "";
+      attempt.tokens = result.tokens?.length || 0;
+      return { ok: !!result.ok, tokens: result.tokens || [], source, attempt };
     } catch (e) {
-      attempts.push({
-        method: "tab",
-        url: source,
-        error: String((e && e.message) || e),
-      });
+      attempt.error = String((e && e.message) || e);
+      return { ok: false, tokens: [], source, attempt };
     } finally {
       if (tab) {
         try {
@@ -413,7 +424,19 @@ async function grabTokenViaTab() {
         } catch (e) {}
       }
     }
+  });
+
+  const results = await Promise.all(jobs);
+
+  // Giữ đúng thứ tự nguồn trong attempts (để dễ đọc log).
+  for (const source of TOKEN_SOURCES) {
+    const hit = results.find((r) => r.source === source);
+    if (hit) attempts.push(hit.attempt);
   }
+
+  // Ưu tiên nguồn đầu tiên (adsmanager) nếu nhiều tab cùng thành công.
+  const winner = results.find((r) => r.ok);
+  if (winner) return { ok: true, tokens: winner.tokens, source: winner.source, attempts };
 
   return { ok: false, error: "", attempts, tokens: [] };
 }

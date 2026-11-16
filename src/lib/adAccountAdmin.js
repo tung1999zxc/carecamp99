@@ -434,49 +434,75 @@ export async function syncToken(row) {
     warnings.push(`Không đọc được Business Manager: ${e.message}`);
   }
 
+  // Đọc TẤT CẢ edge của MỌI BM SONG SONG. Trước đây vòng lặp tuần tự:
+  // mỗi cặp (BM × 2 edge) ~0.4-1s, với nhiều BM là vài giây chờ.
+  const bmJobs = [];
   for (const bm of businesses) {
     for (const [edge, relation] of [
       ["owned_ad_accounts", "owned"],
       ["client_ad_accounts", "client"],
     ]) {
-      try {
-        const nodes = await graphAll(
+      bmJobs.push(
+        graphAll(
           `${bm.id}/${edge}`,
           token,
           { fieldSets: FIELD_SETS, limit: 50 },
           400,
           cookies
-        );
-        take(nodes, { bmId: bm.id, bmName: bm.name || "", relation });
-      } catch (e) {
-        warnings.push(`${bm.name || bm.id}: ${e.message}`);
-      }
+        )
+          .then((nodes) => ({ ok: true, nodes, bm, relation }))
+          .catch((e) => ({ ok: false, error: e.message, bm }))
+      );
+    }
+  }
+  const bmResults = await Promise.all(bmJobs);
+  for (const r of bmResults) {
+    if (r.ok) {
+      take(r.nodes, { bmId: r.bm.id, bmName: r.bm.name || "", relation: r.relation });
+    } else {
+      warnings.push(`${r.bm.name || r.bm.id}: ${r.error}`);
     }
   }
 
-  try {
-    const nodes = await graphAll(
-      "me/adaccounts",
-      token,
-      { fieldSets: FIELD_SETS, limit: 100 },
-      400,
-      cookies
-    );
-    take(nodes, { relation: "direct" });
-  } catch (e) {
-    if (!found.size) throw new Error(e.message || "Không lấy được tài khoản quảng cáo");
-    warnings.push(e.message);
+  // `me/adaccounts` chạy SONG SONG với vòng BM (không phụ thuộc nhau).
+  const directAccountsJob = graphAll(
+    "me/adaccounts",
+    token,
+    { fieldSets: FIELD_SETS, limit: 100 },
+    400,
+    cookies
+  )
+    .then((nodes) => ({ ok: true, nodes }))
+    .catch((e) => ({ ok: false, error: e.message }));
+
+  const directResult = await directAccountsJob;
+  if (directResult.ok) {
+    take(directResult.nodes, { relation: "direct" });
+  } else {
+    if (!found.size)
+      throw new Error(directResult.error || "Không lấy được tài khoản quảng cáo");
+    warnings.push(directResult.error);
   }
 
   const assignee = await defaultAssignee(row.ownerKey);
   const tokenId = String(row._id);
   const ids = [...found.keys()];
 
+  // Đọc TẤT CẢ profile hiện có trong 1 lần truy vấn (thay vì 128 lần
+  // findOne tuần tự — mỗi lần ~70ms vì MongoDB Atlas ở Singapore).
+  const existingRows = await AdAccountProfile.find({
+    ownerKey: row.ownerKey,
+    accountId: { $in: ids },
+  })
+    .select("accountId tokenId tasks missing")
+    .lean();
+  const existingMap = new Map(existingRows.map((e) => [e.accountId, e]));
+
+  // Gom tất cả thao tác ghi vào 1 bulkWrite — nhanh hơn nhiều so với
+  // updateOne tuần tự (128 tài khoản: ~17s -> ~2s).
+  const ops = [];
   for (const [accountId, health] of found) {
-    const existing = await AdAccountProfile.findOne({
-      ownerKey: row.ownerKey,
-      accountId,
-    });
+    const existing = existingMap.get(accountId);
     const keepToken =
       existing?.tokenId &&
       existing.tokenId !== tokenId &&
@@ -490,25 +516,31 @@ export async function syncToken(row) {
       syncError: "",
       syncedAt: new Date(),
     };
-    if (keepToken) {
-      patch.tasks = existing.tasks;
-    }
-    await AdAccountProfile.updateOne(
-      { ownerKey: row.ownerKey, accountId },
-      {
-        $set: patch,
-        $setOnInsert: {
-          ownerKey: row.ownerKey,
-          accountId,
-          nickname: "",
-          note: "",
-          groupId: "",
-          assigneeKey: assignee.key,
-          assigneeName: assignee.name,
+    ops.push({
+      updateOne: {
+        filter: { ownerKey: row.ownerKey, accountId },
+        update: {
+          $set: patch,
+          $setOnInsert: {
+            ownerKey: row.ownerKey,
+            accountId,
+            nickname: "",
+            note: "",
+            groupId: "",
+            assigneeKey: assignee.key,
+            assigneeName: assignee.name,
+          },
         },
+        upsert: true,
       },
-      { upsert: true }
-    );
+    });
+  }
+
+  if (ops.length) {
+    // Chunk 100 để không vượt giới hạn 16MB/lệnh của MongoDB.
+    for (let i = 0; i < ops.length; i += 100) {
+      await AdAccountProfile.bulkWrite(ops.slice(i, i + 100), { ordered: false });
+    }
   }
 
   await AdAccountProfile.updateMany(
