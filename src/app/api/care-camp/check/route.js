@@ -77,25 +77,14 @@ async function __GET(req) {
   const actions = [];
   let checked = 0;
 
-  console.log(
-    `[cron] found ${configs.length} employee rows, cronSecret=${
-      cronSecret ? "yes" : "no"
-    }, isVercelCron=${isVercelCron}`,
-  );
-
   for (const cfg of configs) {
     const settings = await getEmployeeSettings(cfg.employeeKey);
-    console.log(
-      `[cron] ${cfg.employeeKey}: running=${settings.running}, monitored=${
-        settings.monitored?.length || 0
-      }, token=${settings.token ? "yes" : "no"}`,
-    );
     if (!settings.running) continue;
     if (!settings.monitored?.length) continue;
     if (!acquireScanLock(settings.ownerKey)) continue;
 
     try {
-      const result = await scanEmployee(settings, { force: false });
+      const result = await scanEmployee(settings, { force });
       if (!result.skipped) checked += 1;
       actions.push(...(result.actions || []));
     } catch (e) {
