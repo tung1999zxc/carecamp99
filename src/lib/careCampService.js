@@ -1,10 +1,12 @@
 import { connectDB } from "./db";
 import {
+  AdAccountProfile,
   CampAdsetConfig,
   CampDailyStat,
   CampLog,
   CampSettings,
   CareCampEmployee,
+  FbToken,
   User,
 } from "./models";
 import {
@@ -405,6 +407,54 @@ export function evaluateThresholds(metrics, limits, opts = {}) {
 /* ------------------------------------------------------------------ *
  *  Lấy nhóm quảng cáo theo danh sách ID tài khoản (nhóm ĐANG PHÂN PHỐI)
  * ------------------------------------------------------------------ */
+/**
+ * Thử một token khác cho account khi token chính bị Meta từ chối.
+ *
+ * Bối cảnh: token app1 (EAAB…) của Meta chết khi user đổi mật khẩu Facebook
+ * → code 190. Token OAuth (EAAW…) lấy qua popup vẫn sống. Nếu không có cơ chế
+ * fallback, mọi tài khoản gắn với token chết đều báo lỗi dù nhân viên đã
+ * lấy token mới.
+ *
+ * @returns {Promise<string|null>} token thay thế dùng được, hoặc null.
+ */
+async function findWorkingFallbackToken(ownerKey, accountId, badToken) {
+  if (!ownerKey) return null;
+  try {
+    await connectDB();
+    const rows = await FbToken.find({
+      ownerKey,
+      accessToken: { $nin: [badToken, ""] },
+    })
+      .sort({ isPrimary: -1, updatedAt: -1 })
+      .limit(8)
+      .lean();
+
+    for (const row of rows) {
+      const t = String(row.accessToken || "").trim();
+      if (!t || t === badToken) continue;
+      const url = new URL(`${GRAPH_BASE}/act_${accountId}`);
+      url.searchParams.set("fields", "id,name");
+      url.searchParams.set("access_token", t);
+      try {
+        const res = await fetch(url.toString(), {
+          headers: baseHeaders(buildCookieHeader(row.fbCookies || "")),
+          cache: "no-store",
+        });
+        const data = await res.json();
+        if (!data?.error) return t;
+      } catch {
+        /* thử token tiếp theo */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Lấy nhóm quảng cáo theo danh sách ID tài khoản (nhóm ĐANG PHÂN PHỐI)
+ * ------------------------------------------------------------------ */
 export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
   const isCampaign = type === "campaigns";
   const bypassCache = !!options.bypassCache;
@@ -469,49 +519,108 @@ export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
       ? "id,name,status,effective_status,daily_budget,lifetime_budget,insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
       : "id,name,status,effective_status,optimization_goal,daily_budget,lifetime_budget,start_time,stop_time,campaign{id,name},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}";
 
-    const listUrl = new URL(`${GRAPH_BASE}/${actId}/${isCampaign ? "campaigns" : "adsets"}`);
-    listUrl.searchParams.set("fields", fields);
-    listUrl.searchParams.set("limit", "500");
-    listUrl.searchParams.set(
-      "filtering",
-      JSON.stringify([
-        { field: "effective_status", operator: "IN", value: ["ACTIVE"] },
-      ])
-    );
-    listUrl.searchParams.set("access_token", token);
+    // Thử lần lượt: token gốc → token thay thế (nếu token gốc đã chết).
+    // Token EAAB (app1) chết khi user đổi mật khẩu FB; token OAuth EAAW
+    // lấy qua popup vẫn sống → nhờ vậy nhân viên không phải gán lại tài khoản.
+    const candidates = [token];
+    if (options.fallbackToken && options.fallbackToken !== token)
+      candidates.push(options.fallbackToken);
 
-    let listData;
-    try {
-      const listRes = await fetch(listUrl.toString(), {
-        headers: baseHeaders(cookieHeader),
-        cache: "no-store",
-      });
-      listData = await listRes.json();
-    } catch (e) {
-      out.push({
-        accountId,
-        accountName,
-        currency,
-        error: e?.message || "Lỗi mạng",
-        items: [],
-      });
-      continue;
+    let listData = null;
+    let usedToken = token;
+    let listError = null;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      const listUrl = new URL(
+        `${GRAPH_BASE}/${actId}/${isCampaign ? "campaigns" : "adsets"}`
+      );
+      listUrl.searchParams.set("fields", fields);
+      listUrl.searchParams.set("limit", "500");
+      listUrl.searchParams.set(
+        "filtering",
+        JSON.stringify([
+          { field: "effective_status", operator: "IN", value: ["ACTIVE"] },
+        ])
+      );
+      listUrl.searchParams.set("access_token", cand);
+
+      let data;
+      try {
+        const listRes = await fetch(listUrl.toString(), {
+          headers: baseHeaders(cookieHeader),
+          cache: "no-store",
+        });
+        data = await listRes.json();
+      } catch (e) {
+        listError = e?.message || "Lỗi mạng";
+        continue;
+      }
+
+      if (!data?.error) {
+        listData = data;
+        usedToken = cand;
+        break;
+      }
+
+      listError = data.error.message;
+      const code = Number(data.error.code);
+      // Chỉ thử token khác khi lỗi là "token chết" (190) hoặc không đủ quyền
+      // (10) — các lỗi khác (100, 200...) sẽ không giải quyết được bằng token khác.
+      const recoverable = code === 190 || code === 10 || code === 1;
+      if (!recoverable) break;
+
+      // Thử token khác đã lưu của nhân viên (nếu có).
+      if (i === candidates.length - 1 && options.ownerKey) {
+        const alt = await findWorkingFallbackToken(
+          options.ownerKey,
+          accountId,
+          cand
+        );
+        if (alt) {
+          candidates.push(alt);
+        }
+      }
     }
 
-    if (listData?.error) {
+    if (!listData) {
       console.error(
-        `Meta lỗi khi đọc adsets [${accountId}]: code=${listData.error.code} ` +
-          `${listData.error.message} | cookie=${cookieHeader ? "có" : "KHÔNG"} ` +
+        `Meta lỗi khi đọc adsets [${accountId}]: ${listError || "không rõ"} ` +
+          `| cookie=${cookieHeader ? "có" : "KHÔNG"} ` +
           `ownerKey=${options.ownerKey || "-"}`
       );
       out.push({
         accountId,
         accountName,
         currency,
-        error: listData.error.message,
+        error: listError || "Không đọc được dữ liệu Meta",
         items: [],
       });
       continue;
+    }
+
+    // Token thay thế đã dùng được → ghi nhớ để lần sau ưu tiên token này.
+    if (usedToken !== token && options.ownerKey) {
+      try {
+        await CareCampEmployee.findOneAndUpdate(
+          { employeeKey: options.ownerKey },
+          { $set: { accessToken: usedToken } }
+        );
+        // Trỏ profile của tài khoản này sang token mới để lần đọc sau
+        // không bị lặp lại lỗi "token chết".
+        const altRow = await FbToken.findOne({
+          ownerKey: options.ownerKey,
+          accessToken: usedToken,
+        }).lean();
+        if (altRow) {
+          await AdAccountProfile.updateMany(
+            { ownerKey: options.ownerKey, accountId },
+            { $set: { tokenId: String(altRow._id) } }
+          );
+        }
+      } catch {
+        /* ignore */
+      }
     }
 
     // Giữ TẤT CẢ nhóm ACTIVE (kể cả nhóm mới chưa tiêu tiền).
@@ -679,6 +788,7 @@ export async function getSharedAdItems(ownerKey, ids, token, options = {}) {
       fetched = await fetchAdItems(claimed, token, type, {
         bypassCache: true,
         ownerKey,
+        fallbackToken: options.fallbackToken,
       });
     } catch (e) {
       await Promise.all(claimed.map((id) => releaseAccountRead(ownerKey, id)));
@@ -793,7 +903,7 @@ function toAdsetView(node) {
  * Chỉ số nhóm đang giám sát, lấy từ snapshot dùng chung.
  * Không gọi Graph lần thứ hai và không gọi riêng từng nhóm.
  */
-async function fetchMonitoredAdsets(monitored, tokenOrFn, ownerKey) {
+async function fetchMonitoredAdsets(monitored, tokenOrFn, ownerKey, fallbackToken = "") {
   const tokenFor =
     typeof tokenOrFn === "function" ? tokenOrFn : () => tokenOrFn || "";
   const map = new Map();
@@ -811,7 +921,10 @@ async function fetchMonitoredAdsets(monitored, tokenOrFn, ownerKey) {
   // Đi qua snapshot dùng chung. Không gọi Graph nếu lượt quét kia vừa tải.
   for (const [token, accIds] of byToken) {
     try {
-      await getSharedAdItems(ownerKey, accIds, token);
+      await getSharedAdItems(ownerKey, accIds, token, {
+        type: "adsets",
+        fallbackToken,
+      });
     } catch {
       /* account lỗi không chặn các account còn lại */
     }
@@ -994,6 +1107,7 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
       await getSharedAdItems(settings.ownerKey, [acc], tokenFor(acc), {
         force: false,
         type: "adsets",
+        fallbackToken: settings.token || "",
       });
     } catch {
       /* tài khoản lỗi không chặn các tài khoản khác */
@@ -1329,7 +1443,12 @@ export async function autoPauseEmployee(settings) {
   // Tải sẵn chỉ số của TẤT CẢ nhóm đang giám sát (1 request / tài khoản)
   let bulkAdsets = new Map();
   try {
-    bulkAdsets = await fetchMonitoredAdsets(monitored, tokenFor, settings.ownerKey);
+    bulkAdsets = await fetchMonitoredAdsets(
+      monitored,
+      tokenFor,
+      settings.ownerKey,
+      settings.token || ""
+    );
   } catch {
     bulkAdsets = new Map();
   }
@@ -1643,6 +1762,7 @@ export async function scanEmployee(settings, { force = false, accountIds = [] } 
     const part = await getSharedAdItems(settings.ownerKey, bucket.ids, bucket.token, {
       force,
       type: "adsets",
+      fallbackToken: bucket.fallbackToken || settings.token || "",
     });
     data.push(...part);
   }

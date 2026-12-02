@@ -48,8 +48,11 @@ async function __GET(req) {
   let buckets = [];
   try {
     buckets = await bucketAccountTokens(ctx.ownerKey, ids, ctx.token);
+    if (!buckets.length && ctx.token) {
+      buckets = [{ token: ctx.token, ids, fallbackToken: "" }];
+    }
   } catch {
-    buckets = ctx.token ? [{ token: ctx.token, ids }] : [];
+    buckets = ctx.token ? [{ token: ctx.token, ids, fallbackToken: "" }] : [];
   }
   if (!buckets.length) {
     return NextResponse.json(
@@ -68,6 +71,7 @@ async function __GET(req) {
     const part = await getSharedAdItems(ctx.ownerKey, bucket.ids, bucket.token, {
       force: fresh,
       type,
+      fallbackToken: bucket.fallbackToken || "",
     });
     data.push(...part);
   }

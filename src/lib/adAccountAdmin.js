@@ -392,7 +392,13 @@ export async function bucketAccountTokens(ownerKey, ids, fallback = "") {
     if (!groups.has(token)) groups.set(token, []);
     groups.get(token).push(id);
   }
-  return [...groups.entries()].map(([token, accIds]) => ({ token, ids: accIds }));
+  return [...groups.entries()].map(([token, accIds]) => ({
+    token,
+    ids: accIds,
+    // Token chính của nhân viên (thường là token OAuth EAAW mới nhất) —
+    // dùng làm phương án thay thế khi token gắn với tài khoản đã chết.
+    fallbackToken: fallback && fallback !== token ? fallback : "",
+  }));
 }
 
 export async function resolveAccountToken(ownerKey, accountId) {
