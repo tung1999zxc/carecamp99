@@ -11,9 +11,14 @@ import {
   publicPageList,
   saveSelectedPages,
   sendReply,
+  setWebhookSubscription,
+  subscribePageToWebhook,
   syncConversations,
+  unsubscribePageFromWebhook,
   updateConversationTags,
+  WEBHOOK_SUBSCRIBED_FIELDS,
 } from "@/lib/inboxService";
+import { webhookCallbackUrl } from "@/lib/webhookVerify";
 
 export const dynamic = "force-dynamic";
 
@@ -42,6 +47,18 @@ async function __GET(req) {
     if (mode === "selected") {
       const pages = await listSelectedPages(ctx.ownerKey);
       return NextResponse.json({ ok: true, pages });
+    }
+
+    // Thông tin cấu hình webhook để UI hiển thị cho user.
+    if (mode === "webhook") {
+      return NextResponse.json({
+        ok: true,
+        callbackUrl: webhookCallbackUrl(),
+        subscribedFields: WEBHOOK_SUBSCRIBED_FIELDS,
+        hasVerifyToken: !!String(
+          process.env.META_WEBHOOK_VERIFY_TOKEN || ""
+        ).trim(),
+      });
     }
 
     if (mode === "conversation") {
@@ -123,6 +140,29 @@ async function __POST(req) {
       });
       const conversations = await listConversations(ctx.ownerKey, { folder });
       return NextResponse.json({ ok: true, ...result, conversations });
+    }
+
+    if (body.action === "subscribeWebhook") {
+      const selected = await listSelectedPages(ctx.ownerKey);
+      const active = selected.filter((p) => p.selected !== false);
+      const result = await setWebhookSubscription({
+        ownerKey: ctx.ownerKey,
+        userToken: ctx.token,
+        pages: active,
+      });
+      return NextResponse.json({ ok: result.ok, ...result });
+    }
+
+    if (body.action === "unsubscribeWebhook") {
+      const selected = await listSelectedPages(ctx.ownerKey);
+      const active = selected.filter((p) => p.selected !== false);
+      const result = await setWebhookSubscription({
+        ownerKey: ctx.ownerKey,
+        userToken: ctx.token,
+        pages: active,
+        unsubscribe: true,
+      });
+      return NextResponse.json({ ok: result.ok, ...result });
     }
 
     if (body.action === "tag") {

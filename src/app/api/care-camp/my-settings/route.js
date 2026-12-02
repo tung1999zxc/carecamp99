@@ -52,7 +52,7 @@ async function __PUT(req) {
     if (body[k] !== undefined && body[k] !== null && body[k] !== "")
       patch[k] = Number(body[k]);
   });
-  ["useCpl", "useCpc", "useCpcCombo", "pauseCampaignToo", "running"].forEach(
+  ["useCpl", "useCpc", "useCpcCombo", "useCpmCombo", "pauseCampaignToo", "running"].forEach(
     (k) => {
       if (typeof body[k] === "boolean") patch[k] = body[k];
     }

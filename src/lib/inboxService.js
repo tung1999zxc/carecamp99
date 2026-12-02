@@ -7,8 +7,14 @@
  */
 
 import { connectDB } from "./db";
-import { InboxConversation, InboxPage } from "./models";
+import {
+  InboxConversation,
+  InboxConversationMap,
+  InboxPage,
+  WebhookEvent,
+} from "./models";
 import { baseHeaders, buildCookieHeader, resolveFbCookies } from "./metaFetch";
+import { emitInboxEvent } from "./inboxBus";
 
 /**
  * Version Graph API cho phần hộp thư Messenger.
@@ -72,7 +78,7 @@ function cacheSet(cache, key, data) {
  *  Helpers Graph API
  * ------------------------------------------------------------------ */
 
-async function graphGet(path, token, params = {}) {
+export async function graphGet(path, token, params = {}) {
   const url = new URL(`${INBOX_GRAPH_BASE}/${String(path).replace(/^\//, "")}`);
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
@@ -91,7 +97,7 @@ async function graphGet(path, token, params = {}) {
   return data;
 }
 
-async function graphPost(path, token, body) {
+export async function graphPost(path, token, body) {
   const url = new URL(`${INBOX_GRAPH_BASE}/${String(path).replace(/^\//, "")}`);
   const params = new URLSearchParams({ ...body, access_token: token });
   const res = await fetch(url.toString(), {
@@ -714,4 +720,463 @@ export async function sendReply({
   );
 
   return { ok: true, messageId: sent.id, message: sent };
+}
+
+/* ================================================================== *
+ *  PHẦN WEBHOOK — nhận tin nhắn PUSH từ Meta
+ * ================================================================== */
+
+/** Số tin nhắn tối đa giữ lại trong 1 hội thoại (chống phình DB). */
+const MAX_MESSAGES = 800;
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+/**
+ * Tra conversationId cho 1 PSID.
+ *
+ * Thứ tự ưu tiên:
+ *   1. `conversationId` có sẵn trong payload webhook (Messenger/IG mới).
+ *   2. Cache trong `inbox_conversation_map` (đã tra 1 lần trước đó).
+ *   3. Gọi Graph API: `/{page-id}/conversations?user_id={PSID}`.
+ *   4. Fallback: id tổng hợp `w_{pageId}_{psid}`.
+ *
+ * @returns {Promise<string>} conversationId
+ */
+export async function resolveConversationId({
+  ownerKey,
+  pageId,
+  psid,
+  fromPayload = "",
+}) {
+  const pid = String(pageId || "");
+  const ps = String(psid || "");
+  if (!pid || !ps) return "";
+
+  if (fromPayload) return String(fromPayload);
+
+  await connectDB();
+
+  // 2. Cache
+  const cached = await InboxConversationMap.findOne({
+    ownerKey,
+    pageId: pid,
+    psid: ps,
+  })
+    .select("conversationId")
+    .lean();
+  if (cached?.conversationId) return String(cached.conversationId);
+
+  // 3. Gọi Graph API
+  const pageRow = await InboxPage.findOne({ ownerKey, pageId: pid }).lean();
+  const token = pageRow?.pageToken || "";
+  if (token) {
+    try {
+      const data = await graphGet(`${pid}/conversations`, token, {
+        user_id: ps,
+        fields: "id",
+        limit: 5,
+      });
+      const found = Array.isArray(data?.data) ? data.data[0] : null;
+      if (found?.id) {
+        const cid = String(found.id);
+        await InboxConversationMap.findOneAndUpdate(
+          { ownerKey, pageId: pid, psid: ps },
+          { $set: { conversationId: cid }, $setOnInsert: { ownerKey, pageId: pid, psid: ps } },
+          { upsert: true }
+        );
+        return cid;
+      }
+    } catch (e) {
+      console.warn("[webhook] Không tra được conversationId qua API:", e?.message);
+    }
+  }
+
+  // 4. Fallback
+  return `w_${pid}_${ps}`;
+}
+
+/**
+ * Ghi 1 tin nhắn từ webhook vào DB.
+ *
+ * - Dedupe theo `message.mid` (Meta retry webhook rất nhiều lần).
+ * - Upsert hội thoại + push tin nhắn + cập nhật snippet/updatedTime.
+ * - Emit sự kiện để đẩy xuống client đang mở SSE.
+ *
+ * @returns {Promise<{ok:boolean, duplicated?:boolean, conversationId?:string, reason?:string}>}
+ */
+export async function ingestWebhookMessage({
+  ownerKey,
+  pageId,
+  pageName = "",
+  psid,
+  message,
+  conversationId: convIdFromPayload = "",
+}) {
+  await connectDB();
+
+  const pid = String(pageId || "");
+  const ps = String(psid || "");
+  const mid = String(message?.mid || "");
+  if (!pid || !ps || !mid) {
+    return { ok: false, reason: "Thiếu pageId / psid / mid" };
+  }
+
+  const conversationId = await resolveConversationId({
+    ownerKey,
+    pageId: pid,
+    psid: ps,
+    fromPayload: convIdFromPayload,
+  });
+  if (!conversationId) return { ok: false, reason: "Không xác định được conversationId" };
+
+  const existing = await InboxConversation.findOne({
+    ownerKey,
+    conversationId,
+    folder: "inbox",
+  }).lean();
+
+  // Dedupe: tin đã có trong DB -> bỏ qua
+  if ((existing?.messages || []).some((m) => String(m.id) === mid)) {
+    return { ok: true, duplicated: true, conversationId };
+  }
+
+  const isEcho = message?.is_echo === true;
+  const text = extractWebhookText(message);
+  const attachments = extractWebhookAttachments(message);
+  const createdTime = message?.timestamp
+    ? new Date(Number(message.timestamp) * 1000).toISOString()
+    : nowIso();
+
+  // Tin echo = tin do CHÍNH Page gửi -> `sender.id` là Page ID, khách là
+  // `recipient.id`. Đánh dấu isMine = true để hiển thị đúng bên (bubble phải).
+  const doc = {
+    id: mid,
+    from: isEcho ? pid : ps,
+    fromName: isEcho ? pageName || "Page" : "Khách",
+    message: text,
+    createdTime,
+    isMine: isEcho,
+    ...(attachments.length ? { attachments } : {}),
+  };
+
+  const participants = Array.isArray(existing?.participants) ? existing.participants : [];
+  const hasPsid = participants.some((p) => String(p?.id) === ps);
+  // Thêm PSID vào participants nếu chưa có (dùng để resolve người nhận khi reply)
+  const nextParticipants = hasPsid
+    ? participants
+    : [...participants, { id: ps, name: "Khách" }];
+
+  await InboxConversation.findOneAndUpdate(
+    { ownerKey, conversationId, folder: "inbox" },
+    {
+      $set: {
+        pageId: pid,
+        pageName: pageName || existing?.pageName || "",
+        customerName: existing?.customerName || "",
+        snippet: text || existing?.snippet || "",
+        updatedTime: createdTime,
+        // Tin echo không phải tin chưa đọc
+        unreadCount: isEcho
+          ? Number(existing?.unreadCount) || 0
+          : (Number(existing?.unreadCount) || 0) + 1,
+        source: "webhook",
+        lastSyncedAt: new Date(),
+      },
+      $setOnInsert: {
+        ownerKey,
+        conversationId,
+        folder: "inbox",
+        participants: nextParticipants,
+        // KHÔNG khai báo `messages` ở đây — `$push messages` sẽ tự tạo
+        // mảng nếu chưa có. Khai báo cả hai sẽ gây lỗi MongoDB
+        // "Updating the path 'messages' would create a conflict".
+        messageCursor: "",
+        hasMoreMessages: true,
+        tags: [],
+      },
+      $push: { messages: doc },
+    },
+    { upsert: true }
+  );
+
+  // Cắt bớt tin cũ nếu mảng quá dài (chống phình DB)
+  await trimConversationMessages(ownerKey, conversationId);
+
+  // Đẩy xuống client đang mở SSE
+  emitInboxEvent({
+    ownerKey,
+    conversationId,
+    pageId: pid,
+    pageName: pageName || existing?.pageName || "",
+    message: doc,
+    isEcho,
+  });
+
+  return { ok: true, conversationId };
+}
+
+/** Giữ tối đa MAX_MESSAGES tin mới nhất trong 1 hội thoại. */
+async function trimConversationMessages(ownerKey, conversationId) {
+  const doc = await InboxConversation.findOne({
+    ownerKey,
+    conversationId,
+    folder: "inbox",
+  })
+    .select("messages")
+    .lean();
+  const msgs = doc?.messages || [];
+  if (msgs.length <= MAX_MESSAGES) return;
+
+  const keep = msgs.slice(msgs.length - MAX_MESSAGES);
+  await InboxConversation.updateOne(
+    { ownerKey, conversationId, folder: "inbox" },
+    { $set: { messages: keep } }
+  );
+}
+
+/** Lấy text hiển thị từ message của Meta. */
+function extractWebhookText(msg) {
+  if (typeof msg?.text === "string" && msg.text.trim()) return msg.text;
+  const atts = Array.isArray(msg?.attachments) ? msg.attachments : [];
+  if (atts.length) {
+    const first = atts[0] || {};
+    const label = first.title || first.name || first.mime_type || "file";
+    return `[${first.mime_type || "file"}] ${label}`;
+  }
+  if (msg?.quick_reply?.payload) return `[quick reply] ${msg.quick_reply.payload}`;
+  if (msg?.sticker_id) return "[sticker]";
+  return "";
+}
+
+/** Lấy attachments để UI hiển thị ảnh/file. */
+function extractWebhookAttachments(msg) {
+  const atts = Array.isArray(msg?.attachments) ? msg.attachments : [];
+  return atts
+    .map((a) => ({
+      mime_type: a?.mime_type || "",
+      title: a?.title || a?.name || "",
+      url: a?.url || "",
+      image_url: a?.image_url || "",
+    }))
+    .filter((a) => a.mime_type || a.title || a.url);
+}
+
+/**
+ * Subscribe 1 Page vào webhook của app.
+ *
+ * Gọi `POST /{page-id}/subscribed_apps` với danh sách field cần theo dõi.
+ * Phải làm cho TỪNG Page — subscribe ở cấp app là chưa đủ.
+ *
+ * @returns {Promise<{ok:boolean, error?:string}>}
+ */
+export async function subscribePageToWebhook(pageId, token) {
+  const pid = String(pageId || "");
+  if (!pid) return { ok: false, error: "Thiếu Page ID" };
+  if (!token) return { ok: false, error: "Thiếu Page Access Token" };
+
+  try {
+    await graphPost(`${pid}/subscribed_apps`, token, {
+      subscribed_fields: WEBHOOK_SUBSCRIBED_FIELDS.join(","),
+    });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e?.message || "Lỗi subscribe" };
+  }
+}
+
+/** Unsubscribe 1 Page khỏi webhook. */
+export async function unsubscribePageFromWebhook(pageId, token) {
+  const pid = String(pageId || "");
+  if (!pid) return { ok: false, error: "Thiếu Page ID" };
+  if (!token) return { ok: false, error: "Thiếu Page Access Token" };
+  try {
+    await graphPost(`${pid}/subscribed_apps`, token, {});
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e?.message || "Lỗi unsubscribe" };
+  }
+}
+
+/** Các field webhook đang theo dõi. */
+export const WEBHOOK_SUBSCRIBED_FIELDS = [
+  "messages",
+  "messaging_postbacks",
+  "message_reactions",
+];
+
+/**
+ * Subscribe/Unsubscribe nhiều Page đã chọn vào webhook.
+ *
+ * Dùng token trong DB (manual trước, sau đó token tự lấy từ `me/accounts`).
+ *
+ * @param {object} opts
+ * @param {string} opts.ownerKey
+ * @param {string} opts.userToken   token user để lấy Page token nếu DB chưa có
+ * @param {Array}  opts.pages       [{ id, name }]
+ * @param {boolean} opts.unsubscribe
+ */
+export async function setWebhookSubscription({
+  ownerKey,
+  userToken = "",
+  pages = [],
+  unsubscribe = false,
+}) {
+  await connectDB();
+
+  const ids = pages.map((p) => String(p.id || "")).filter(Boolean);
+  if (!ids.length) return { ok: true, results: [], errors: ["Chưa chọn Page nào"] };
+
+  const rows = await InboxPage.find({
+    ownerKey,
+    pageId: { $in: ids },
+  }).lean();
+  const rowMap = new Map(rows.map((r) => [String(r.pageId), r]));
+
+  const results = [];
+  const errors = [];
+
+  for (const p of pages) {
+    const pid = String(p.id || "");
+    if (!pid) continue;
+    const row = rowMap.get(pid);
+    const name = p.name || row?.pageName || pid;
+
+    let token = "";
+    try {
+      token = await resolvePageToken(
+        pid,
+        userToken,
+        row?.manualToken ? row?.pageToken || "" : "",
+        row?.pageToken || ""
+      );
+    } catch (e) {
+      errors.push(`${name}: ${e?.message || "Không lấy được token"}`);
+      continue;
+    }
+
+    if (!token) {
+      errors.push(`${name}: chưa có Page Access Token`);
+      continue;
+    }
+
+    const r = unsubscribe
+      ? await unsubscribePageFromWebhook(pid, token)
+      : await subscribePageToWebhook(pid, token);
+
+    if (r.ok) {
+      results.push({ id: pid, name, ok: true });
+    } else {
+      errors.push(`${name}: ${r.error}`);
+    }
+  }
+
+  return { ok: errors.length === 0, results, errors };
+}
+
+/**
+ * Tìm ownerKey của Page — dùng để map webhook event vào đúng nhân viên.
+ *
+ * Một Page có thể thuộc nhiều owner (nhiều nhân viên cùng chăm 1 Page)
+ * → trả về mảng ownerKey.
+ */
+export async function findOwnersByPage(pageId) {
+  await connectDB();
+  const pid = String(pageId || "");
+  if (!pid) return [];
+  const rows = await InboxPage.find({ pageId: pid })
+    .select("ownerKey pageName pageToken")
+    .lean();
+  return rows.map((r) => ({
+    ownerKey: r.ownerKey,
+    pageName: r.pageName || "",
+    pageToken: r.pageToken || "",
+  }));
+}
+
+/**
+ * Xử lý toàn bộ payload webhook của Meta.
+ *
+ * @param {object} body payload đã parse JSON
+ * @returns {Promise<{ok:boolean, processed:number, skipped:number, errors:string[]}>}
+ */
+export async function handleWebhookPayload(body) {
+  const result = { ok: true, processed: 0, skipped: 0, errors: [] };
+  const entries = Array.isArray(body?.entry) ? body.entry : [];
+
+  for (const entry of entries) {
+    const pageId = String(entry?.id || "");
+    if (!pageId) continue;
+
+    const owners = await findOwnersByPage(pageId);
+    if (!owners.length) {
+      result.skipped += 1;
+      result.errors.push(`Page ${pageId}: chưa có ai theo dõi (chưa lưu vào DB)`);
+      continue;
+    }
+
+    const messaging = Array.isArray(entry?.messaging) ? entry.messaging : [];
+    for (const evt of messaging) {
+      // Tin do chính Page gửi (is_echo) -> thường đã lưu lúc bấm GỬI,
+      // nhưng vẫn nên ghi để không mất tin gửi từ thiết bị/điện thoại khác.
+      const message = evt?.message;
+      if (!message) continue;
+
+      const eventId = String(message.mid || `${pageId}_${evt.timestamp || ""}`);
+
+      // Dedupe toàn cục: cùng 1 event -> chỉ xử lý 1 lần cho mọi owner
+      const fresh = await markWebhookEvent(eventId);
+      if (!fresh) {
+        result.skipped += 1;
+        continue;
+      }
+
+      const isEcho = message?.is_echo === true;
+      // Tin inbound: sender = khách. Tin echo: sender = Page, recipient = khách.
+      const psid = isEcho
+        ? String(evt?.recipient?.id || "")
+        : String(evt?.sender?.id || "");
+      const convIdPayload = String(evt?.conversation?.id || "");
+
+      if (!psid) {
+        result.skipped += 1;
+        result.errors.push(`${pageId}: thiếu sender.id (${message.mid || "?"})`);
+        continue;
+      }
+
+      for (const owner of owners) {
+        try {
+          const r = await ingestWebhookMessage({
+            ownerKey: owner.ownerKey,
+            pageId,
+            pageName: owner.pageName,
+            psid,
+            message,
+            conversationId: convIdPayload,
+          });
+          if (r.ok && !r.duplicated) result.processed += 1;
+          else if (r.duplicated) result.skipped += 1;
+          else if (r.reason) result.errors.push(`${pageId}: ${r.reason}`);
+        } catch (e) {
+          result.errors.push(`${pageId}/${owner.ownerKey}: ${e?.message}`);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+/** Ghi 1 dòng log webhook (dùng cho dedupe toàn cục + audit). */
+async function markWebhookEvent(eventId) {
+  await connectDB();
+  try {
+    await WebhookEvent.create({ eventId: String(eventId) });
+    return true;
+  } catch (e) {
+    if (e?.code === 11000) return false;
+    console.error("[webhook] markWebhookEvent lỗi:", e?.message);
+    return true;
+  }
 }

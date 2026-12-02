@@ -70,6 +70,11 @@ export default function InboxMerged() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState(null);
 
+  // Trạng thái realtime (webhook)
+  const [live, setLive] = useState(false); // SSE đã kết nối hay chưa
+  const [webhookInfo, setWebhookInfo] = useState(null); // callbackUrl, subscribedFields
+  const [subscribing, setSubscribing] = useState(false);
+
   const messagesRef = useRef(null);
   // Giữ vị trí scroll khi thêm tin cũ hơn (để không bị nhảy)
   const prevScrollHeightRef = useRef(0);
@@ -77,6 +82,8 @@ export default function InboxMerged() {
   const lastConvIdRef = useRef("");
   // Chống gọi trùng khi lướt lên liên tục
   const loadingOlderRef = useRef(false);
+  // Đếm số tin đến từ webhook (để hiển thị badge "có tin mới")
+  const newMsgCountRef = useRef(0);
 
   /* ---------------- API helpers ---------------- */
   const apiGet = useCallback(async (qs = "") => {
@@ -120,22 +127,128 @@ export default function InboxMerged() {
     }
   }, [apiGet]);
 
-  const loadConversations = useCallback(async (folderKey = folder) => {
-    setLoading(true);
-    try {
-      const data = await apiGet(`?mode=conversations&folder=${folderKey}`);
-      setConversations(data.conversations || []);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [apiGet, folder]);
+  const loadConversations = useCallback(
+    async (folderKey = folder, silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const data = await apiGet(`?mode=conversations&folder=${folderKey}`);
+        setConversations(data.conversations || []);
+      } catch (e) {
+        if (!silent) setError(e.message);
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [apiGet, folder]
+  );
 
   useEffect(() => {
     loadSelected().catch(() => {});
     loadConversations(folder).catch(() => {});
   }, [loadSelected, loadConversations, folder]);
+
+  /* ---------------- Lấy thông tin cấu hình webhook ---------------- */
+  useEffect(() => {
+    apiGet("?mode=webhook")
+      .then((d) => setWebhookInfo(d))
+      .catch(() => {});
+  }, [apiGet]);
+
+  /* ================================================================
+   *  REALTIME — nhận tin nhắn mới từ webhook
+   *
+   *  Cơ chế 2 tầng:
+   *   1. SSE  — nhận event ngay lập tức (nếu server cùng instance).
+   *   2. Polling 5s — dự phòng luôn bật (Vercel serverless nhiều instance
+   *      nên SSE có thể không nhận được event; polling đảm bảo không lỡ tin).
+   * ================================================================ */
+  useEffect(() => {
+    let es = null;
+    let timer = null;
+    let closed = false;
+
+    const applyEvent = (p) => {
+      if (!p?.conversationId) return;
+
+      // Cập nhật danh sách hội thoại
+      setConversations((list) => {
+        const idx = list.findIndex((c) => c.id === p.conversationId);
+        if (idx === -1) {
+          // Hội thoại chưa có trong list -> thêm mới (để không bỏ lỡ tin)
+          return [
+            {
+              id: p.conversationId,
+              folder: "inbox",
+              pageId: p.pageId,
+              pageName: p.pageName,
+              customerName: "Khách",
+              snippet: p.message?.message || "",
+              updatedTime: p.message?.createdTime || new Date().toISOString(),
+              unreadCount: 1,
+              tags: [],
+            },
+            ...list,
+          ];
+        }
+        const next = [...list];
+        next[idx] = {
+          ...next[idx],
+          snippet: p.message?.message || next[idx].snippet,
+          updatedTime: p.message?.createdTime || next[idx].updatedTime,
+          unreadCount: (Number(next[idx].unreadCount) || 0) + 1,
+        };
+        return next;
+      });
+
+      // Nếu đang mở đúng hội thoại đó -> thêm tin vào khung chat
+      setCurrent((c) => {
+        if (!c || c.id !== p.conversationId) return c;
+        const msgs = c.messages || [];
+        if (msgs.some((m) => m.id === p.message?.id)) return c; // đã có
+        return {
+          ...c,
+          messages: [...msgs, p.message],
+          snippet: p.message?.message || c.snippet,
+          updatedTime: p.message?.createdTime || c.updatedTime,
+        };
+      });
+    };
+
+    // ---- 1. SSE ----
+    try {
+      es = new EventSource("/api/care-camp/inbox/stream");
+      es.addEventListener("hello", () => {
+        if (!closed) setLive(true);
+      });
+      es.addEventListener("message", (e) => {
+        try {
+          applyEvent(JSON.parse(e.data));
+        } catch {
+          /* ignore */
+        }
+      });
+      es.onerror = () => {
+        // EventSource tự reconnect; chỉ cần báo mất kết nối.
+        if (!closed) setLive(false);
+      };
+    } catch {
+      /* SSE không khả dụng -> dùng polling */
+    }
+
+    // ---- 2. Polling dự phòng ----
+    const POLL_MS = 5000;
+    timer = setInterval(() => {
+      // Chỉ poll khi tab đang hiển thị (tiết kiệm tài nguyên).
+      if (typeof document !== "undefined" && document.hidden) return;
+      loadConversations(folder, true).catch(() => {});
+    }, POLL_MS);
+
+    return () => {
+      closed = true;
+      if (timer) clearInterval(timer);
+      if (es) es.close();
+    };
+  }, [loadConversations, folder]);
 
   /* ---------------- Lọc hiển thị ---------------- */
   const visiblePages = useMemo(() => {
@@ -256,6 +369,37 @@ export default function InboxMerged() {
       setError(e.message);
     } finally {
       setLoading(false);
+    }
+  }
+
+  /**
+   * Subscribe/Unsubscribe các Page đã chọn vào webhook của Meta.
+   * Mỗi Page phải subscribe riêng — subscribe ở cấp app là chưa đủ.
+   */
+  async function toggleWebhook(unsubscribe = false) {
+    setSubscribing(true);
+    setError("");
+    try {
+      const data = await apiPost({
+        action: unsubscribe ? "unsubscribeWebhook" : "subscribeWebhook",
+      });
+      const okCount = (data.results || []).length;
+      const errs = data.errors || [];
+      if (errs.length) {
+        setNotice({ type: "orange", text: errs.join(" · ") });
+      } else {
+        setNotice({
+          type: "green",
+          text: unsubscribe
+            ? `🔌 Đã hủy webhook cho ${okCount} Page`
+            : `🔌 Đã bật webhook cho ${okCount} Page`,
+        });
+      }
+      setTimeout(() => setNotice(null), 5000);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSubscribing(false);
     }
   }
 
@@ -483,6 +627,60 @@ export default function InboxMerged() {
             {loading ? "⏳" : "📥"} LÀM MỚI HỘP THƯ
           </button>
           <span className="muted">{status}</span>
+          <span
+            className="muted"
+            title={
+              live
+                ? "Đang nhận tin nhắn trực tiếp qua webhook"
+                : "Chưa kết nối realtime (vẫn có polling 5s)"
+            }
+            style={{ fontSize: 11 }}
+          >
+            {live ? "🟢 REALTIME" : "🟡 POLLING"}
+          </span>
+        </div>
+      </div>
+
+      {/* Thanh cấu hình webhook */}
+      <div
+        className="alert alert-blue"
+        style={{ fontSize: 12, lineHeight: 1.7, marginBottom: 12 }}
+      >
+        <div style={{ fontWeight: 700, marginBottom: 4 }}>
+          🔌 WEBHOOK (nhận tin nhắn trực tiếp, không cần bấm làm mới)
+        </div>
+        <div>
+          <b>Callback URL:</b>{" "}
+          <code style={{ wordBreak: "break-all" }}>
+            {webhookInfo?.callbackUrl || "/api/webhook/messenger"}
+          </code>{" "}
+          — đăng ký chính xác URL này trong Meta Developers → Webhooks.
+        </div>
+        <div>
+          <b>Subscribe fields:</b>{" "}
+          <code>{(webhookInfo?.subscribedFields || []).join(", ")}</code>
+          {webhookInfo && !webhookInfo.hasVerifyToken && (
+            <span style={{ color: "#b45309" }}>
+              {" "}
+              ⚠️ Thiếu <code>META_WEBHOOK_VERIFY_TOKEN</code> trong .env
+            </span>
+          )}
+        </div>
+        <div style={{ marginTop: 6, display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            className="btn btn-blue btn-sm"
+            onClick={() => toggleWebhook(false)}
+            disabled={subscribing}
+          >
+            {subscribing ? "⏳" : "🔌"} BẬT WEBHOOK CHO CÁC PAGE ĐÃ CHỌN
+          </button>
+          <button
+            className="btn btn-plain btn-sm"
+            onClick={() => toggleWebhook(true)}
+            disabled={subscribing}
+          >
+            🔇 Tắt webhook
+          </button>
         </div>
       </div>
 

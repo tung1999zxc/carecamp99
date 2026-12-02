@@ -19,6 +19,7 @@ async function __GET(req) {
       useCpl: s.useCpl,
       useCpc: s.useCpc,
       useCpcCombo: s.useCpcCombo,
+      useCpmCombo: s.useCpmCombo,
       isRunning: s.isRunning,
       adsetIds: s.adsetIds,
       lastRunAt: s.lastRunAt,
@@ -40,6 +41,7 @@ async function __PUT(req) {
   if (body.useCpl !== undefined) patch.useCpl = !!body.useCpl;
   if (body.useCpc !== undefined) patch.useCpc = !!body.useCpc;
   if (body.useCpcCombo !== undefined) patch.useCpcCombo = !!body.useCpcCombo;
+  if (body.useCpmCombo !== undefined) patch.useCpmCombo = !!body.useCpmCombo;
   if (body.isRunning !== undefined) patch.isRunning = !!body.isRunning;
   if (body.adsetIds !== undefined)
     patch.adsetIds = Array.isArray(body.adsetIds) ? body.adsetIds.map(String) : [];

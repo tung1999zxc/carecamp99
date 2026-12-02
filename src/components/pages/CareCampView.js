@@ -148,6 +148,7 @@ export default function CareCampPage() {
   const [useCpl, setUseCpl] = useState(false);
   const [useCpc, setUseCpc] = useState(false);
   const [useCpcCombo, setUseCpcCombo] = useState(false);
+  const [useCpmCombo, setUseCpmCombo] = useState(false);
   const [pauseCampaignToo, setPauseCampaignToo] = useState(false);
   const [running, setRunning] = useState(false);
   const [monitored, setMonitored] = useState([]);
@@ -199,6 +200,7 @@ export default function CareCampPage() {
       setUseCpl(!!d.useCpl);
       setUseCpc(!!d.useCpc);
       setUseCpcCombo(!!d.useCpcCombo);
+      setUseCpmCombo(!!d.useCpmCombo);
       setPauseCampaignToo(!!d.pauseCampaignToo);
       setRunning(!!d.running);
       setHasToken(!!d.hasToken);
@@ -487,6 +489,7 @@ export default function CareCampPage() {
           useCpl,
           useCpc,
           useCpcCombo,
+          useCpmCombo,
           pauseCampaignToo,
           ...extra,
         };
@@ -513,7 +516,7 @@ export default function CareCampPage() {
         setSaving(false);
       }
     },
-    [maxSpend, maxPrice, maxCpm, maxCpc, useCpl, useCpc, useCpcCombo, pauseCampaignToo],
+    [maxSpend, maxPrice, maxCpm, maxCpc, useCpl, useCpc, useCpcCombo, useCpmCombo, pauseCampaignToo],
   );
 
   /* ---------------- Bắt đầu / dừng giám sát ---------------- */
@@ -763,18 +766,21 @@ export default function CareCampPage() {
       const limitCpc = local.maxCpc || conf?.maxCpc || maxCpc;
 
       // ⭐ Điều kiện TẮT (khớp backend):
-      //   Thường:      spend > maxSpend && price > maxPrice && cpm > maxCpm
-      //   Kết hợp CPC: spend > maxSpend && price > maxPrice && cpc > maxCpc && cpm > maxCpm
+      //   Mặc định:      spend > maxSpend && price > maxPrice   (KHÔNG xét CPM)
+      //   Kết hợp CPC:  + cpc > maxCpc
+      //   Kết hợp CPM:  + cpm > maxCpm
       const priceBreached = result.count === 0 || price > limitPrice;
       const cpcBreached =
         r.metrics.inlineLinkClicks === 0 || cpc > limitCpc;
       const spendOk = r.metrics.spend > limitSpend;
       const cpmOk = r.metrics.cpm > limitCpm;
+      // ⭐ CPM CHỈ là điều kiện khi bật chế độ "Kết hợp CPM".
+      const cpmCondition = useCpmCombo ? cpmOk : true;
       const breached = useCpcCombo
-        ? spendOk && priceBreached && cpcBreached && cpmOk
+        ? spendOk && priceBreached && cpcBreached && cpmCondition
         : useCpc
-          ? spendOk && cpcBreached && cpmOk
-          : spendOk && priceBreached && cpmOk;
+          ? spendOk && cpcBreached && cpmCondition
+          : spendOk && priceBreached && cpmCondition;
 
       // So sánh với lần quét trước (để hiển thị mức tăng KQ)
       const prev = prevResults[String(r.adsetId)];
@@ -803,6 +809,7 @@ export default function CareCampPage() {
     useCpl,
     useCpc,
     useCpcCombo,
+    useCpmCombo,
     monitored,
     candidateLimits,
     maxSpend,
@@ -2288,7 +2295,7 @@ export default function CareCampPage() {
                 <label
                   style={{ fontSize: 12, fontWeight: 700, color: "#7c3aed" }}
                 >
-                  3. CPM &gt; (VNĐ)
+                  3. CPM &gt; (VNĐ) — chỉ dùng ở chế độ Kết hợp CPM
                 </label>
                 <InputNumber
                   style={{ width: "100%", marginTop: 4 }}
@@ -2357,7 +2364,17 @@ export default function CareCampPage() {
                       onChange={setUseCpcCombo}
                     />{" "}
                     <span style={{ color: "#be123c" }}>
-                      Kết hợp CPC (4 điều kiện)
+                      Kết hợp CPC (thêm điều kiện CPC)
+                    </span>
+                  </span>
+                  <span style={{ fontSize: 12 }}>
+                    <Switch
+                      size="small"
+                      checked={useCpmCombo}
+                      onChange={setUseCpmCombo}
+                    />{" "}
+                    <span style={{ color: "#7c3aed" }}>
+                      Kết hợp CPM (thêm điều kiện CPM)
                     </span>
                   </span>
                   <span style={{ fontSize: 12 }}>
@@ -2385,15 +2402,28 @@ export default function CareCampPage() {
                 border: "1px dashed #bae6fd",
               }}
             >
-              💡 Nhóm bị tắt khi <b>ĐỒNG THỜI</b>: tiêu &gt; ngưỡng tiền{" "}
-              <b>VÀ</b> giá /KQ &gt; ngưỡng giá <b>VÀ</b> CPM &gt; ngưỡng CPM
+              💡 Nhóm bị tắt khi <b>ĐỒNG THỘI</b>: tiêu &gt; ngưỡng tiền{" "}
+              <b>VÀ</b> giá /KQ &gt; ngưỡng giá
               {useCpcCombo ? (
                 <>
                   {" "}
                   <b>VÀ</b> CPC &gt; ngưỡng CPC
                 </>
               ) : null}
-              . Khi số kết quả tăng lên, ngưỡng tiêu tự động được nâng thêm{" "}
+              {useCpmCombo ? (
+                <>
+                  {" "}
+                  <b>VÀ</b> CPM &gt; ngưỡng CPM
+                </>
+              ) : null}
+              .{" "}
+              {useCpmCombo ? null : (
+                <>
+                  <b>CPM KHÔNG phải điều kiện tắt</b> (mặc định) — bật{" "}
+                  <b>Kết hợp CPM</b> để thêm điều kiện CPM.{" "}
+                </>
+              )}
+              Khi số kết quả tăng lên, ngưỡng tiêu tự động được nâng thêm{" "}
               <b>ngưỡng giá × số KQ tăng</b>.
               <br />
               ♻️ <b>Bật lại</b> nhóm đã tắt tự động: KHÔNG xét CPM, chỉ cần{" "}

@@ -27,6 +27,7 @@ Chỉ cần điền:
 | `CRON_SECRET` | ✅ | Chuỗi ngẫu nhiên (Vercel cron gọi `/api/care-camp/check`) |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | ⬜ | Tài khoản admin tạo lần đầu |
 | `NEXT_PUBLIC_APP_URL` | ✅ | `http://localhost:3000` khi dev, domain khi deploy |
+| `META_WEBHOOK_VERIFY_TOKEN` | ⬜ | Token tự chọn cho webhook (xem mục 9) |
 
 ## 3. Tạo admin & chạy
 
@@ -148,8 +149,66 @@ Nhân viên được admin tạo tại trang **👤 Tài Khoản**
 | `camp_adset_configs` | Ngưỡng riêng từng nhóm + số KQ lần trước |
 | `camp_logs` | Nhật ký tự động tắt / nâng ngưỡng / thao tác tay |
 | `camp_daily_stats` | Snapshot mỗi nhóm mỗi ngày (phục vụ Báo cáo) |
+| `inbox_pages` | Page đã chọn + Page Access Token (theo ownerKey) |
+| `inbox_conversations` | Hội thoại gộp + tin nhắn + tag (theo ownerKey) |
+| `inbox_conversation_map` | Cache Page + PSID → conversationId (webhook) |
+| `webhook_events` | Log event webhook đã xử lý (chống ghi trùng) |
 
-## 8. Cấu trúc thư mục
+## 8. Webhook — nhận tin nhắn trực tiếp (không cần bấm "Làm mới")
+
+Ngoài cơ chế **pull** (bấm "LÀM MỚI HỘP THƯ" → gọi Graph API), hệ thống hỗ trợ
+**push** qua webhook của Meta: khách nhắn tin → tin xuất hiện trên UI gần như tức thì.
+
+### 8.1. Biến môi trường
+
+```env
+META_WEBHOOK_VERIFY_TOKEN=<chuỗi-tự-chọn>
+```
+
+`FB_APP_SECRET` (đã có sẵn) được dùng để verify chữ ký `X-Hub-Signature-256`.
+
+### 8.2. Cần public HTTPS
+
+Meta **không** gọi được `http://localhost:3001`. Dùng ngrok / Cloudflare Tunnel khi dev,
+hoặc domain HTTPS khi deploy.
+
+### 8.3. Đăng ký trong Meta Developers
+
+**Meta Developers → App của bạn → Webhooks → Add Callback:**
+
+| Ô | Điền |
+|---|---|
+| Callback URL | `https://<domain>/api/webhook/messenger` |
+| Verify Token | giá trị `META_WEBHOOK_VERIFY_TOKEN` |
+| Subscribe Fields | `messages`, `messaging_postbacks`, `message_reactions` |
+
+### 8.4. Subscribe từng Page
+
+Mỗi Page phải subscribe riêng (subscribe ở cấp app là chưa đủ). Vào trang
+**💬 Chat Bot** → bấm **"🔌 BẬT WEBHOOK CHO CÁC PAGE ĐÃ CHỌN"**. Lệnh gọi thực tế:
+
+```
+POST /{PAGE_ID}/subscribed_apps?subscribed_fields=messages,messaging_postbacks,message_reactions
+```
+
+> App phải ở trạng thái **Live** để nhận webhook của các Page không thuộc app.
+
+### 8.5. Kiến trúc
+
+```
+Meta → POST /api/webhook/messenger
+     → verify X-Hub-Signature-256 (HMAC-SHA256 với FB_APP_SECRET)
+     → tra ownerKey theo pageId (inbox_pages)
+     → upsert inbox_conversations + $push messages
+     → emit event → SSE /api/care-camp/inbox/stream → EventSource trong trình duyệt
+```
+
+Client dùng **2 tầng**: SSE (realtime) + polling 5s (dự phòng, vì Vercel serverless
+mỗi instance là container riêng nên SSE có thể không nhận được event).
+
+Nút **"LÀM MỚI HỘP THƯ"** vẫn giữ lại làm cơ chế đối soát (bù event bị mất).
+
+## 9. Cấu trúc thư mục
 
 ```
 src/
@@ -161,7 +220,19 @@ src/
 │  │  ├─ settings/       # Cấu hình Telegram riêng
 │  │  └─ accounts/       # Quản lý tài khoản
 │  ├─ api/               # REST API (auth, care-camp/*, accounts)
+│  │  └─ webhook/messenger/  # Nhận event push từ Meta
 │  └─ login/
 ├─ components/SidebarMenu.js
 └─ lib/                  # db, models, auth, meta, careService, telegram, utils
+                         # + inboxService, inboxBus, webhookVerify
+```
+
+## 10. Script test webhook
+
+```bash
+node scripts/test-webhook.mjs        # test signature verify + dedupe + ghi DB
+node scripts/test-sse.mjs            # test end-to-end: login → SSE → webhook → event
+node scripts/seed-test-page.mjs      # tạo 1 Page giả để test
+node scripts/check-webhook-summary.mjs # xem dữ liệu đã ghi
+node scripts/cleanup-test-webhook.mjs  # xoá dữ liệu test
 ```

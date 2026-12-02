@@ -52,6 +52,12 @@ const CampSettingsSchema = new Schema(
     //   maxCpc → tắt nhóm khi đồng thời: tiêu > maxSpend VÀ giá > maxPrice
     //   VÀ CPC > maxCpc VÀ CPM > maxCpm (4 điều kiện).
     useCpcCombo: { type: Boolean, default: false },
+    // ⭐ Chế độ "Kết hợp CPM": MẶC ĐỊNH KHÔNG xét CPM khi tắt nhóm.
+    //   - Tắt (mặc định):  tiêu > maxSpend VÀ giá > maxPrice
+    //                      (+ CPC > maxCpc nếu bật "Kết hợp CPC")
+    //   - Kết hợp CPM:    thêm điều kiện CPM > maxCpm
+    //   Bật cờ này → CPM trở thành điều kiện BẮT BUỘC khi tắt nhóm.
+    useCpmCombo: { type: Boolean, default: false },
     pauseCampaignToo: { type: Boolean, default: false },
     isRunning: { type: Boolean, default: false },
     adsetIds: { type: [String], default: [] }, // nhóm đang được giám sát
@@ -213,6 +219,8 @@ const InboxConversationSchema = new Schema(
     // Còn tin nhắn cũ hơn để tải không
     hasMoreMessages: { type: Boolean, default: true },
     lastSyncedAt: { type: Date, default: null },
+    // Nguồn tạo hội thoại: "pull" (đồng bộ qua Graph API) | "webhook" (push)
+    source: { type: String, default: "pull" },
   },
   { timestamps: true }
 );
@@ -221,6 +229,42 @@ InboxConversationSchema.index(
   { unique: true }
 );
 InboxConversationSchema.index({ ownerKey: 1, updatedTime: -1 });
+
+/* ------------------------------------------------------------------ *
+ *  inbox_conversation_map — cache ánh xạ Page + PSID -> conversationId
+ *  Webhook Messenger không luôn gửi kèm conversation.id, nên cần tra
+ *  1 lần qua Graph API rồi cache lại để lần sau khỏi gọi API.
+ * ------------------------------------------------------------------ */
+const InboxConversationMapSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    pageId: { type: String, required: true },
+    psid: { type: String, required: true },
+    conversationId: { type: String, required: true },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { timestamps: true }
+);
+InboxConversationMapSchema.index(
+  { ownerKey: 1, pageId: 1, psid: 1 },
+  { unique: true }
+);
+
+/* ------------------------------------------------------------------ *
+ *  webhook_events — nhật ký event webhook đã xử lý (dedupe + audit)
+ * ------------------------------------------------------------------ */
+const WebhookEventSchema = new Schema(
+  {
+    eventId: { type: String, required: true }, // mid / postback id
+    ownerKey: { type: String, default: "" },
+    pageId: { type: String, default: "" },
+    type: { type: String, default: "" }, // message | postback | echo
+    createdAt: { type: Date, default: Date.now },
+  },
+  { timestamps: true }
+);
+WebhookEventSchema.index({ eventId: 1 }, { unique: true });
+WebhookEventSchema.index({ createdAt: -1 });
 
 /* ------------------------------------------------------------------ *
  *  fb_tokens — nhiều token Facebook trên một người (nhiều nick / BM)
@@ -324,6 +368,12 @@ export const InboxPage =
 export const InboxConversation =
   mongoose.models.InboxConversation ||
   mongoose.model("InboxConversation", InboxConversationSchema);
+export const InboxConversationMap =
+  mongoose.models.InboxConversationMap ||
+  mongoose.model("InboxConversationMap", InboxConversationMapSchema);
+export const WebhookEvent =
+  mongoose.models.WebhookEvent ||
+  mongoose.model("WebhookEvent", WebhookEventSchema);
 export const FbToken =
   mongoose.models.FbToken || mongoose.model("FbToken", FbTokenSchema);
 export const AdGroup =

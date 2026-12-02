@@ -104,6 +104,7 @@ export async function getEmployeeSettings(ownerKey) {
     useCpl: !!s?.useCpl,
     useCpc: !!s?.useCpc,
     useCpcCombo: !!s?.useCpcCombo,
+    useCpmCombo: !!s?.useCpmCombo,
     pauseCampaignToo: !!s?.pauseCampaignToo,
     running: !!s?.isRunning,
     monitored: Array.isArray(s?.monitored) ? s.monitored : [],
@@ -140,7 +141,7 @@ export async function saveEmployeeSettings(ownerKey, patch) {
     if (patch[k] !== undefined && patch[k] !== null && patch[k] !== "")
       sPatch[k] = toNumber(patch[k]);
   });
-  ["useCpl", "useCpc", "useCpcCombo", "pauseCampaignToo"].forEach((k) => {
+  ["useCpl", "useCpc", "useCpcCombo", "useCpmCombo", "pauseCampaignToo"].forEach((k) => {
     if (typeof patch[k] === "boolean") sPatch[k] = patch[k];
   });
   if (patch.running !== undefined) sPatch.isRunning = !!patch.running;
@@ -506,14 +507,19 @@ export function pickResult(
  *    không xét CPM) — giống extension.
  *
  * Điều kiện tắt:
- *   - Thường:        spend > maxSpend && price > maxPrice && cpm > maxCpm
- *   - Kết hợp CPC:   spend > maxSpend && price > maxPrice && cpc > maxCpc && cpm > maxCpm
+ *   - Mặc định (KHÔNG xét CPM):
+ *       spend > maxSpend && price > maxPrice
+ *       (chế độ CPC:  spend > maxSpend && cpc > maxCpc)
+ *   - Kết hợp CPM (bật `useCpmCombo`): thêm điều kiện cpm > maxCpm
+ *   - Kết hợp CPC (bật `useCpcCombo`): thêm điều kiện cpc > maxCpc
+ *     (và nếu bật cả `useCpmCombo` → thêm cả cpm > maxCpm)
  */
 export function evaluateThresholds(metrics, limits, opts = {}) {
   const {
     useCpl = false,
     useCpc = false,
     useCpcCombo = false,
+    useCpmCombo = false,
     optimizationGoal = "",
     inboxCount = null,
   } = opts;
@@ -543,11 +549,16 @@ export function evaluateThresholds(metrics, limits, opts = {}) {
   const spendOk = metrics.spend > limitSpend;
   const cpmOk = metrics.cpm > limitCpm;
 
+  // ⭐ CPM CHỈ là điều kiện khi bật chế độ "Kết hợp CPM".
+  //    Mặc định KHÔNG xét CPM khi tắt nhóm.
+  const cpmRequired = !!useCpmCombo;
+  const cpmCondition = cpmRequired ? cpmOk : true;
+
   const breached = useCpcCombo
-    ? spendOk && priceBreached && cpcBreached && cpmOk
+    ? spendOk && priceBreached && cpcBreached && cpmCondition
     : useCpc
-      ? spendOk && cpcBreached && cpmOk
-      : spendOk && priceBreached && cpmOk;
+      ? spendOk && cpcBreached && cpmCondition
+      : spendOk && priceBreached && cpmCondition;
 
   return {
     result,
@@ -558,6 +569,7 @@ export function evaluateThresholds(metrics, limits, opts = {}) {
     cpmOk,
     priceBreached,
     cpcBreached,
+    cpmRequired,
     limitSpend,
     limitPrice,
     limitCpm,
@@ -1540,7 +1552,7 @@ export async function autoResumeEmployee(
         cpm: metrics.cpm,
         result: result.count,
         resultLabel: label,
-        message: `ĐÃ BẬT LẠI nhóm "${adset.name || p.name}" — đã có KQ mới trong ngưỡng cho phép (${label}: ${priceDisplay}, CPM: ${fmtVnd(metrics.cpm)}đ)${raiseLine}`,
+        message: `ĐÃ BẬT LẠI nhóm "${adset.name || p.name}" — đã có KQ mới trong ngưỡng cho phép (${label}: ${priceDisplay}, CPM tham khảo: ${fmtVnd(metrics.cpm)}đ)${raiseLine}`,
       });
       await CampLog.create({
         ownerKey: settings.ownerKey,
@@ -1658,7 +1670,7 @@ export async function autoResumeEmployee(
         const tk = await accountLabel(tokenFor(p.accountId), p.accountId);
         await notifyTelegram(
           settings,
-          `♻️ <b>TỰ ĐỘNG BẬT LẠI NHÓM</b> ♻️\n- TK: ${tk}\n- Nhóm: ${adset.name || p.name}\n- Đã tiêu: ${fmtVnd(metrics.spend)} đ\n- ${label}: ${priceDisplay} (Ngưỡng: ${fmtVnd(limits.maxPrice)} đ)\n- CPM: ${fmtVnd(metrics.cpm)} đ\n- Ngưỡng tiêu: ${fmtVnd(limits.maxSpend)} đ → <b>${fmtVnd(currentMaxSpend)} đ</b>${
+          `♻️ <b>TỰ ĐỘNG BẬT LẠI NHÓM</b> ♻️\n- TK: ${tk}\n- Nhóm: ${adset.name || p.name}\n- Đã tiêu: ${fmtVnd(metrics.spend)} đ\n- ${label}: ${priceDisplay} (Ngưỡng: ${fmtVnd(limits.maxPrice)} đ)\n- CPM (tham khảo): ${fmtVnd(metrics.cpm)} đ\n- Ngưỡng tiêu: ${fmtVnd(limits.maxSpend)} đ → <b>${fmtVnd(currentMaxSpend)} đ</b>${
             raiseDiff > 0 ? ` (+${raiseDiff} KQ)` : ""
           }\n- Lý do: Đã có kết quả mới trong ngưỡng cho phép`
         );
@@ -1720,6 +1732,7 @@ export async function autoPauseEmployee(settings, { readOnly = false } = {}) {
   const useCpl = !!settings.useCpl;
   const useCpc = !!settings.useCpc;
   const useCpcCombo = !!settings.useCpcCombo;
+  const useCpmCombo = !!settings.useCpmCombo;
   const pauseCampaignToo = settings.pauseCampaignToo;
   const globalMaxSpend = toNumber(settings.maxSpend) || DEFAULTS.maxSpend;
   const globalMaxPrice = toNumber(settings.maxPrice) || DEFAULTS.maxPrice;
@@ -1963,8 +1976,9 @@ export async function autoPauseEmployee(settings, { readOnly = false } = {}) {
     }
 
     /* ---- Điều kiện TẮT ----
-     * Thường:       spend > maxSpend && price > maxPrice && cpm > maxCpm
-     * Kết hợp CPC:  spend > maxSpend && price > maxPrice && cpc > maxCpc && cpm > maxCpm
+     * Mặc định:      spend > maxSpend && price > maxPrice   (KHÔNG xét CPM)
+     * Kết hợp CPC:  + cpc > maxCpc
+     * Kết hợp CPM:  + cpm > maxCpm
      */
     const evalRes = evaluateThresholds(
       metrics,
@@ -1973,21 +1987,28 @@ export async function autoPauseEmployee(settings, { readOnly = false } = {}) {
         useCpl,
         useCpc,
         useCpcCombo,
+        useCpmCombo,
         optimizationGoal: adset.optimization_goal || "",
         inboxCount,
       }
     );
 
     if (!readOnly && evalRes.breached) {
+      const cpmPart = useCpmCombo
+        ? ` · CPM ${fmtVnd(metrics.cpm)}đ > ${fmtVnd(limitCpm)}đ`
+        : "";
+      const cpcPart = useCpcCombo
+        ? ` · CPC ${fmtVnd(cpc)}đ > ${fmtVnd(limitCpc)}đ`
+        : "";
       const reason = useCpcCombo
-        ? `Giá ${fmtVnd(price)}đ > ${fmtVnd(limitPrice)}đ · CPC ${fmtVnd(cpc)}đ > ${fmtVnd(limitCpc)}đ · CPM ${fmtVnd(metrics.cpm)}đ > ${fmtVnd(limitCpm)}đ`
+        ? `Giá ${fmtVnd(price)}đ > ${fmtVnd(limitPrice)}đ${cpcPart}${cpmPart}`
         : useCpc
           ? metrics.inlineLinkClicks === 0
             ? "Không có click link"
-            : `CPC ${fmtVnd(cpc)}đ > ${fmtVnd(limitCpc)}đ`
+            : `CPC ${fmtVnd(cpc)}đ > ${fmtVnd(limitCpc)}đ${cpmPart}`
           : result.count === 0
             ? "Không có kết quả (hội thoại/click)"
-            : `Giá ${fmtVnd(price)}đ > ${fmtVnd(limitPrice)}đ`;
+            : `Giá ${fmtVnd(price)}đ > ${fmtVnd(limitPrice)}đ${cpmPart}`;
 
       try {
         const pauseRes = await setAdsetStatus(
@@ -2092,9 +2113,14 @@ export async function autoPauseEmployee(settings, { readOnly = false } = {}) {
             const campLine = campaignPaused
               ? `\n- Đã tắt luôn chiến dịch: ${adset.campaign?.name || adset.campaign?.id}`
               : "";
+            // ⭐ CPM chỉ là ĐIỀU KIỆN khi bật chế độ "Kết hợp CPM" → đánh dấu
+            //   rõ, còn lại chỉ hiển thị cho tham khảo.
+            const cpmLine = useCpmCombo
+              ? `- CPM: ${fmtVnd(metrics.cpm)} đ (điều kiện, ngưỡng ${fmtVnd(limitCpm)} đ)\n`
+              : `- CPM: ${fmtVnd(metrics.cpm)} đ (chỉ tham khảo)\n`;
             await notifyTelegram(
               settings,
-              `✂️ <b>TỰ ĐỘNG TẮT NHÓM (${priceLabel})</b> ✂️\n- TK: ${tk}\n- Nhóm: ${adset.name || m.name}\n- Đã tiêu: ${fmtVnd(metrics.spend)} đ\n- Click Link: ${metrics.inlineLinkClicks}\n- Hội thoại / KQ: ${result.count}\n- Giá: ${priceDisplay} (Ngưỡng ${priceLabel}: ${fmtVnd(limitPrice)} đ)\n- CPM: ${fmtVnd(metrics.cpm)} đ\n- Lý do: ${reason}${campLine}`
+              `✂️ <b>TỰ ĐỘNG TẮT NHÓM (${priceLabel})</b> ✂️\n- TK: ${tk}\n- Nhóm: ${adset.name || m.name}\n- Đã tiêu: ${fmtVnd(metrics.spend)} đ\n- Click Link: ${metrics.inlineLinkClicks}\n- Hội thoại / KQ: ${result.count}\n- Giá: ${priceDisplay} (Ngưỡng ${priceLabel}: ${fmtVnd(limitPrice)} đ)\n${cpmLine}- Lý do: ${reason}${campLine}`
             );
           } catch {
             /* bỏ qua lỗi Telegram */
