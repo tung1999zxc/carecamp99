@@ -4,7 +4,11 @@
  * Cấu hình Access Token + Tài khoản QC (Facebook).
  *
  * Tách riêng thành component để dùng chung cho trang "Cấu Hình" (/settings),
- * tránh nhân bản logic OAuth popup / cào token.
+ * tránh nhân bản logic OAuth popup.
+ *
+ * ⚠️ ĐÂY LÀ LUỒNG LẤY TOKEN DUY NHẤT của hệ thống: OAuth popup
+ * (code → access token 60 ngày). Mọi luồng khác (quét Ads Manager, dán token
+ * thủ công, extension) đã bị gỡ bỏ.
  *
  * Mọi thay đổi sau khi lưu sẽ báo qua window event "carecamp:settings-updated"
  * để trang Care Camp đồng bộ lại cấu hình (token, tài khoản đã chọn).
@@ -18,7 +22,6 @@ import {
   SaveOutlined,
   SearchOutlined,
   SyncOutlined,
-  ThunderboltOutlined,
 } from "@ant-design/icons";
 import { readJson } from "@/lib/json";
 
@@ -44,7 +47,6 @@ export function notifySettingsUpdated() {
 export { readJson } from "@/lib/json";
 
 export default function FacebookConfigCard() {
-  const [token, setToken] = useState("");
   const [hasToken, setHasToken] = useState(false);
   const [accountsText, setAccountsText] = useState("");
   const [selectedAccountIds, setSelectedAccountIds] = useState([]);
@@ -52,7 +54,6 @@ export default function FacebookConfigCard() {
   const [accSearch, setAccSearch] = useState("");
   const [accLoading, setAccLoading] = useState(false);
   const [fbLoading, setFbLoading] = useState(false);
-  const [scraping, setScraping] = useState(false);
   const [saving, setSaving] = useState(false);
   const [fbAppConfigured, setFbAppConfigured] = useState(false);
   // Token đang lưu trong DB có đúng định dạng Access Token của Facebook không?
@@ -153,7 +154,7 @@ export default function FacebookConfigCard() {
   const autoGetToken = async () => {
     if (!fbAppConfigured) {
       message.error(
-        "Server chưa cấu hình Facebook App (FB_APP_ID / FB_APP_SECRET). Hãy dán token thủ công hoặc liên hệ admin cấu hình.",
+        "Server chưa cấu hình Facebook App (FB_APP_ID / FB_APP_SECRET). Hãy liên hệ admin cấu hình.",
       );
       return;
     }
@@ -191,6 +192,13 @@ export default function FacebookConfigCard() {
       } catch {
         // ignore
       }
+      // Xóa kết quả lưu tạm ngay lập tức — nếu không, lần OAuth sau có thể
+      // đọc lại kết quả cũ và báo "thành công" dựa trên token của lần trước.
+      try {
+        localStorage.removeItem("fbTokenResult");
+      } catch {
+        /* ignore */
+      }
 
       if (payload?.ok) {
         message.success(
@@ -207,6 +215,8 @@ export default function FacebookConfigCard() {
     };
 
     const onMessage = (e) => {
+      // Chỉ nhận message từ cùng origin của ứng dụng.
+      if (e.origin !== window.location.origin) return;
       if (e.data?.type === "FB_TOKEN_RESULT") finish(e.data.payload);
     };
     window.addEventListener("message", onMessage);
@@ -230,48 +240,6 @@ export default function FacebookConfigCard() {
     }, 800);
   };
 
-  /* ---------------- Facebook: lấy token nhanh (giống extension) ---------------- */
-  // Với web, server không có cookie phiên FB nên có thể không tìm thấy;
-  // khi đó hệ thống tự chuyển sang popup OAuth để lấy token đầy đủ quyền.
-  const scrapeToken = async () => {
-    setScraping(true);
-    try {
-      const res = await fetch("/api/care-camp/facebook/auto-token", {
-        method: "POST",
-      });
-      const json = await readJson(res);
-
-      if (json.ok && json.token) {
-        setToken(json.token);
-        setHasToken(true);
-        // Lưu ngay vào cấu hình (giống extension lưu vào chrome.storage)
-        const ok = await saveSettings({ token: json.token });
-        if (ok) {
-          message.success(
-            `✅ Đã lấy và lưu token (${json.token.slice(0, 12)}...).`,
-          );
-        } else {
-          message.success(
-            `✅ Đã lấy được token (${json.token.slice(0, 12)}...). Bấm 'Lưu cấu hình' để lưu.`,
-          );
-        }
-      } else {
-        message.warning(
-          json.error ||
-            "Không tìm thấy Token. Hãy mở 1 tab Facebook để đảm bảo đã đăng nhập!",
-        );
-        // Mở popup OAuth để lấy token đầy đủ quyền
-        autoGetToken();
-      }
-    } catch (e) {
-      console.error(e);
-      message.error("Kiểm tra lại quyền truy cập / kết nối mạng.");
-      autoGetToken();
-    } finally {
-      setScraping(false);
-    }
-  };
-
   /* ---------------- Chọn / bỏ chọn tài khoản QC ---------------- */
   const toggleAccount = (id) => {
     setSelectedAccountIds((prev) => {
@@ -290,42 +258,37 @@ export default function FacebookConfigCard() {
   };
 
   /* ---------------- Lưu cấu hình ---------------- */
-  const saveSettings = useCallback(
-    async (extra = {}) => {
-      setSaving(true);
-      try {
-        const accounts = accountsText
-          .split(/[\s,;]+/)
-          .map((s) => s.replace(/^act_/i, "").trim())
-          .filter(Boolean)
-          .map((id) => ({ id, name: id }));
+  const saveSettings = useCallback(async () => {
+    setSaving(true);
+    try {
+      const accounts = accountsText
+        .split(/[\s,;]+/)
+        .map((s) => s.replace(/^act_/i, "").trim())
+        .filter(Boolean)
+        .map((id) => ({ id, name: id }));
 
-        const payload = { accounts, ...extra };
-        if (token && token.trim()) payload.token = token.trim();
-
-        const res = await fetch(API_SETTINGS, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        const json = await readJson(res);
-        if (!res.ok) throw new Error(json.error || "Lỗi lưu cấu hình.");
-        const d = json.data || {};
-        setHasToken(!!d.hasToken);
-        setToken("");
-        message.success(json.message || "Đã lưu cấu hình.");
-        notifySettingsUpdated();
-        return true;
-      } catch (e) {
-        console.error(e);
-        message.error(e?.message || "Lỗi lưu cấu hình.");
-        return false;
-      } finally {
-        setSaving(false);
-      }
-    },
-    [accountsText, token],
-  );
+      // KHÔNG gửi token: token được lưu thẳng vào DB bởi OAuth callback.
+      // Luồng lấy token duy nhất là popup OAuth.
+      const res = await fetch(API_SETTINGS, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accounts }),
+      });
+      const json = await readJson(res);
+      if (!res.ok) throw new Error(json.error || "Lỗi lưu cấu hình.");
+      const d = json.data || {};
+      setHasToken(!!d.hasToken);
+      message.success(json.message || "Đã lưu cấu hình.");
+      notifySettingsUpdated();
+      return true;
+    } catch (e) {
+      console.error(e);
+      message.error(e?.message || "Lỗi lưu cấu hình.");
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }, [accountsText]);
 
   /* ---------------- Danh sách tài khoản QC đã lọc ---------------- */
   const filteredFbAccounts = useMemo(() => {
@@ -361,30 +324,14 @@ export default function FacebookConfigCard() {
             🔑 Access Token {hasToken && <Tag color="green">Đã có</Tag>}
           </label>
           <Space.Compact style={{ width: "100%", marginTop: 4 }}>
-            <Input.Password
-              style={{ flex: 1 }}
-              placeholder="EAAB... (để trống = giữ token cũ)"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-            />
-            <Tooltip title="Tự động lấy token từ nick Facebook đang đăng nhập (mở popup Facebook)">
+            <Tooltip title="Lấy Access Token từ nick Facebook đang đăng nhập (mở popup Facebook — luồng duy nhất)">
               <Button
                 icon={<FacebookOutlined />}
                 loading={fbLoading}
                 onClick={autoGetToken}
-                style={{ whiteSpace: "nowrap" }}
+                style={{ whiteSpace: "nowrap", width: "100%" }}
               >
-                Lấy token tự động
-              </Button>
-            </Tooltip>
-            <Tooltip title="Cào Ads Manager để tìm token EAAB... (giống nút 'LẤY TOKEN TỰ ĐỘNG' của extension)">
-              <Button
-                icon={<ThunderboltOutlined />}
-                loading={scraping}
-                onClick={scrapeToken}
-                style={{ whiteSpace: "nowrap" }}
-              >
-                ⚡ Lấy token nhanh
+                Lấy token tự động (popup Facebook)
               </Button>
             </Tooltip>
           </Space.Compact>
@@ -440,7 +387,7 @@ export default function FacebookConfigCard() {
           title={
             fbAppConfigured
               ? "Chưa có Access Token — bấm 'Lấy token tự động' để lấy token từ nick Facebook đang đăng nhập."
-              : "Chưa có Access Token — hãy dán token Meta (quyền ads_read, ads_management) hoặc cấu hình FB_APP_ID / FB_APP_SECRET trên server để lấy token tự động."
+              : "Chưa có Access Token — cần cấu hình FB_APP_ID / FB_APP_SECRET trên server để lấy token qua popup Facebook."
           }
         />
       )}
@@ -450,7 +397,7 @@ export default function FacebookConfigCard() {
           style={{ marginTop: 12 }}
           type="error"
           showIcon
-          title="Access Token đang lưu không hợp lệ (không phải token Facebook) — Facebook sẽ báo lỗi 'Cannot parse access token'. Hãy lấy token mới bằng 'Lấy token tự động' hoặc kết nối lại từ extension."
+          title="Access Token đang lưu không hợp lệ (không phải token Facebook) — Facebook sẽ báo lỗi 'Cannot parse access token'. Hãy lấy token mới bằng nút 'Lấy token tự động'."
         />
       )}
 

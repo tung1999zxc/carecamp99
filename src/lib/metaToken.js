@@ -70,10 +70,9 @@ export function explainMetaError(message, code, context = "generic") {
     return {
       title: "Meta không chấp nhận token này",
       hint:
-        "Token tồn tại nhưng Meta từ chối (code 1). Với token EAAB (app1 token) " +
-        "điều này thường do THIẾU COOKIE PHIÊN (c_user + xs) — hãy bấm " +
-        "'Kết nối Facebook' trên extension để lấy cookie, hoặc dùng token OAuth " +
-        "của app bạn.",
+        "Token tồn tại nhưng Meta từ chối (code 1). Hãy bấm " +
+        "'Lấy token tự động' (popup OAuth) để lấy token mới, hoặc kiểm tra " +
+        "quyền (ads_read / ads_management) của token đang lưu.",
       raw,
     };
   }

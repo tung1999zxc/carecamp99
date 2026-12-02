@@ -8,7 +8,7 @@ export const GLOBAL_KEY = "global";
 /**
  * Tạo tài khoản người dùng + hồ sơ nhân viên (careCampEmployees) đi kèm.
  * Luồng duy nhất dùng chung cho mọi cách đăng ký/tạo tài khoản
- * (extension, web dashboard, trang đăng ký) để tránh tình trạng
+ * (web dashboard, trang đăng ký) để tránh tình trạng
  * user có nhưng thiếu hồ sơ nhân viên → API đọc theo hồ sơ trả về rỗng.
  *
  * @param {object} params
@@ -71,7 +71,7 @@ export async function createUserWithEmployee({
 
 /**
  * Bảo đảm bản ghi `careCampEmployees` tồn tại cho một ownerKey.
- * Dùng chung cho: đăng nhập extension, lần đầu vào /care-camp, ...
+ * Dùng chung cho: lần đầu vào /care-camp, ...
  * - ownerKey "global" (admin): chỉ tạo nếu chưa có, không ghi đè tên của
  *   bản ghi chung (có thể đã được đặt bởi admin khác).
  * - ownerKey cá nhân (mkt): tạo nếu chưa có và cập nhật tên theo user.

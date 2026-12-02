@@ -1,11 +1,13 @@
 import { NextResponse } from "next/server";
+import crypto from "crypto";
 import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getRedirectUri, getScopes } from "@/lib/facebookAuth";
+import { createSignedState, FB_OAUTH_STATE_COOKIE } from "@/lib/oauthState";
 
 export const dynamic = "force-dynamic";
 
-// Version Graph cho OAuth dialog (v20.0 — giống bản extension đang chạy ổn).
+// Version Graph cho OAuth dialog (v20.0).
 const OAUTH_VERSION = process.env.FB_GRAPH_VERSION || "v20.0";
 
 /**
@@ -31,9 +33,13 @@ async function __GET(req) {
     );
   }
 
-  const state = Buffer.from(
-    JSON.stringify({ uid: user._id.toString(), popup: true, ts: Date.now() })
-  ).toString("base64url");
+  // `state` = payload có chữ ký HMAC + nonce ngẫu nhiên (chống CSRF).
+  // Nonce cũng được lưu trong cookie httpOnly để callback so khớp.
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const state = createSignedState({
+    uid: user._id.toString(),
+    nonce,
+  });
 
   const loginUrl = new URL(
     `https://www.facebook.com/${OAUTH_VERSION}/dialog/oauth`
@@ -45,7 +51,7 @@ async function __GET(req) {
   loginUrl.searchParams.set("state", state);
 
   const res = NextResponse.redirect(loginUrl.toString());
-  res.cookies.set("fb_oauth_state", state, {
+  res.cookies.set(FB_OAUTH_STATE_COOKIE, nonce, {
     httpOnly: true,
     sameSite: "lax",
     path: "/",

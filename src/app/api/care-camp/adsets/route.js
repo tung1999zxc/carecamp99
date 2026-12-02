@@ -109,7 +109,9 @@ async function __POST(req) {
   const body = await req.json();
   const ctx = await getOwnerContext(user);
 
-  /* ---- Lưu token + danh sách tài khoản QC (trang "Tài khoản") ---- */
+  /* ---- Lưu danh sách tài khoản QC (trang "Tài khoản") ----
+   * KHÔNG nhận `accessToken` ở đây: token chỉ được lưu bởi OAuth callback
+   * (/api/care-camp/facebook/callback) — đây là luồng lấy token duy nhất. */
   if (body.action === "save-profile") {
     const accounts = String(body.accountIds || "")
       .split(/[\s,;]+/)
@@ -118,19 +120,16 @@ async function __POST(req) {
       .map((id) => ({ id, name: id }));
 
     try {
-      await saveEmployeeSettings(ctx.ownerKey, {
-        token: (body.accessToken || "").trim(),
-        accounts,
-      });
+      await saveEmployeeSettings(ctx.ownerKey, { accounts });
     } catch (e) {
       return NextResponse.json(
-        { error: e?.message || "Lỗi lưu token." },
+        { error: e?.message || "Lỗi lưu tài khoản QC." },
         { status: 400 }
       );
     }
     return NextResponse.json({
       ok: true,
-      message: "Đã lưu token & tài khoản QC của bạn",
+      message: "Đã lưu danh sách tài khoản QC của bạn",
     });
   }
 

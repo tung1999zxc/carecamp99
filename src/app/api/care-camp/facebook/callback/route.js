@@ -1,6 +1,7 @@
 import { connectDB } from "@/lib/db";
 import { withJsonErrors } from "@/lib/apiHandler";
-import { User, CareCampEmployee } from "@/lib/models";
+import { CareCampEmployee, FbToken } from "@/lib/models";
+import { getUserFromRequest } from "@/lib/auth";
 import { exchangeCodeForToken, getRedirectUri } from "@/lib/facebookAuth";
 import { handleFacebookCallback } from "@/lib/facebookCallback";
 import { GRAPH_BASE } from "@/lib/meta";
@@ -55,22 +56,21 @@ async function __GET(req) {
     saveToken: async (accessToken) => {
       await connectDB();
 
-      // Lấy uid từ state để biết lưu token cho ai
-      const { searchParams } = new URL(req.url);
-      const state = searchParams.get("state") || "";
-      let uid = "";
-      try {
-        uid = JSON.parse(Buffer.from(state, "base64url").toString()).uid || "";
-      } catch {
-        /* ignore */
+      // Lấy user từ SESSION cookie — KHÔNG lấy uid từ `state`.
+      // `state` là dữ liệu do client gửi lên; dù nó đã được ký HMAC thì
+      // việc quyết định "lưu token cho ai" vẫn phải dựa trên phiên đăng nhập
+      // đã xác thực của chính request này.
+      const user = await getUserFromRequest(req);
+      if (!user) {
+        throw new Error(
+          "Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại rồi lấy token."
+        );
       }
-
-      const user = uid ? await User.findById(uid) : null;
-      if (!user) return "";
 
       const ownerKey =
         user.role === "admin" ? "global" : user.employeeKey || user.email;
 
+      // 1) Token chính trong bản ghi nhân viên.
       await CareCampEmployee.findOneAndUpdate(
         { employeeKey: ownerKey },
         {
@@ -79,6 +79,23 @@ async function __GET(req) {
         },
         { upsert: true }
       );
+
+      // 2) Ghi vào `fb_tokens` (kho token) + đặt làm token chính, để token
+      //    xuất hiện ở trang "Tài Khoản QC" và được quản lý như các token khác.
+      let row = await FbToken.findOne({ ownerKey, accessToken });
+      if (!row) {
+        row = await FbToken.create({
+          ownerKey,
+          label: `Facebook OAuth · ${user.name || ownerKey}`,
+          accessToken,
+          isPrimary: false,
+        });
+      }
+      // Token mới lấy luôn là token chính.
+      await FbToken.updateMany({ ownerKey }, { $set: { isPrimary: false } });
+      row.isPrimary = true;
+      row.lastError = "";
+      await row.save();
 
       return user.name || "";
     },

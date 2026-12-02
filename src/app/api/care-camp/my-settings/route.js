@@ -37,8 +37,8 @@ async function __PUT(req) {
   const body = await req.json();
   const patch = {};
 
-  if (typeof body.token === "string" && body.token.trim())
-    patch.token = body.token.trim();
+  // KHÔNG nhận `token` từ client: token chỉ được lưu bởi OAuth callback
+  // (/api/care-camp/facebook/callback) sau khi đổi code thành công.
   if (body.accounts !== undefined)
     patch.accounts = (Array.isArray(body.accounts) ? body.accounts : []).map(
       (a) => ({

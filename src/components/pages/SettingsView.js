@@ -19,7 +19,7 @@ export default function SettingsPage() {
           setEnv(d.telegram.envFallback);
         }
       });
-    fetch("/api/care-camp/token-check?token=probe", { cache: "no-store" })
+    fetch("/api/care-camp/token-check?mode=probe", { cache: "no-store" })
       .then((r) => readJson(r))
       .then((d) => d.redirectUri && setRedirectUri(d.redirectUri))
       .catch(() => {});

@@ -47,9 +47,6 @@ export default function AdAccountsView() {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [tokenLabel, setTokenLabel] = useState("");
-  const [tokenValue, setTokenValue] = useState("");
-  const [makePrimary, setMakePrimary] = useState(true);
   const [groupName, setGroupName] = useState("");
   const [groupNote, setGroupNote] = useState("");
   const [bulkGroup, setBulkGroup] = useState("");
@@ -163,23 +160,6 @@ export default function AdAccountsView() {
     }));
   }
 
-  async function addToken(e) {
-    e.preventDefault();
-    const ok = await act(
-      {
-        action: "add-token",
-        label: tokenLabel,
-        accessToken: tokenValue,
-        makePrimary,
-      },
-      "add-token"
-    );
-    if (ok) {
-      setTokenLabel("");
-      setTokenValue("");
-    }
-  }
-
   async function addGroup(e) {
     e.preventDefault();
     const ok = await act({ action: "save-group", name: groupName, note: groupNote }, "save-group");
@@ -210,41 +190,8 @@ export default function AdAccountsView() {
         <div className="card-title">Token Facebook</div>
         <p className="muted" style={{ marginTop: -6, fontSize: 13 }}>
           Mỗi nick hoặc Business Manager một token. Token chính là token Care Camp và Lên Camp đang dùng khi tài khoản không gắn nick khác.
+          Token được lấy tự động qua popup Facebook tại trang <b>Cấu Hình</b>.
         </p>
-        <form onSubmit={addToken} className="row" style={{ alignItems: "flex-end" }}>
-          <div>
-            <label htmlFor="ad-token-label">Tên nick</label>
-            <input
-              id="ad-token-label"
-              value={tokenLabel}
-              onChange={(e) => setTokenLabel(e.target.value)}
-              placeholder="Nick chính, BM khách A..."
-            />
-          </div>
-          <div style={{ flex: 2 }}>
-            <label htmlFor="ad-token-value">Access token</label>
-            <input
-              id="ad-token-value"
-              type="password"
-              value={tokenValue}
-              onChange={(e) => setTokenValue(e.target.value)}
-              placeholder="EAAB..."
-              required
-            />
-          </div>
-          <label style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
-            <input
-              type="checkbox"
-              checked={makePrimary}
-              onChange={(e) => setMakePrimary(e.target.checked)}
-              style={{ width: "auto" }}
-            />
-            Đặt làm token chính
-          </label>
-          <button className="btn" disabled={!!busy} type="submit">
-            {busy === "add-token" ? "Đang lưu..." : "Thêm và đồng bộ"}
-          </button>
-        </form>
 
         <div style={{ marginTop: 12 }}>
           <button
@@ -321,7 +268,7 @@ export default function AdAccountsView() {
               {!loading && tokens.length === 0 && (
                 <tr>
                   <td colSpan={isAdmin ? 6 : 5} className="muted">
-                    Chưa có token. Dán token ở trên, hoặc lấy token ở mục Cấu Hình rồi quay lại bấm đồng bộ.
+                    Chưa có token. Lấy token ở mục <b>Cấu Hình</b> (popup Facebook) rồi quay lại bấm đồng bộ.
                   </td>
                 </tr>
               )}

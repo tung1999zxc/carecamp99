@@ -17,14 +17,13 @@
  *   Cookie: c_user=...; xs=...; datr=...
  *   User-Agent: <UA Chrome>
  *
- * Cookie do extension đọc từ trình duyệt (chrome.cookies) → lưu vào
- * `fbtokens.fbCookies` → được nạp lại ở đây theo ownerKey.
+ * Cookie phiên Facebook đã lưu trong `fbtokens.fbCookies` → được nạp lại
+ * ở đây theo ownerKey.
  */
 
 /**
  * Version Graph API dùng cho MỌI lời gọi (đọc adsets, insights, bật/tắt).
- * Mặc định v20.0 — đúng version mà bản extension tham khảo đang chạy ổn.
- * Có thể override bằng biến môi trường META_GRAPH_VERSION.
+ * Mặc định v20.0. Có thể override bằng biến môi trường META_GRAPH_VERSION.
  */
 export const GRAPH_VERSION = process.env.META_GRAPH_VERSION || "v20.0";
 
@@ -68,7 +67,7 @@ export function buildCookieHeader(cookies) {
 const COOKIE_CACHE_TTL = 60 * 1000; // 60 giây
 const cookieCache = new Map(); // ownerKey -> { cookies, ts }
 
-/** Xoá cache cookie (gọi sau khi extension lưu cookie mới). */
+/** Xoá cache cookie (gọi sau khi lưu cookie mới). */
 export function clearCookieCache(ownerKey = "") {
   if (ownerKey) cookieCache.delete(ownerKey);
   else cookieCache.clear();

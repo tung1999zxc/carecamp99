@@ -1,9 +1,9 @@
 /**
- * Chatbot — Hộp thư gộp các Page (thay thế chrome.storage.local của extension).
+ * Chatbot — Hộp thư gộp các Page.
  *
  * Mọi dữ liệu người dùng (Page đã chọn, hội thoại, tag, tin nhắn) được lưu
  * vào MongoDB theo `ownerKey` (employeeKey | "global"), nên mỗi nhân viên
- * có dữ liệu riêng và không còn phụ thuộc vào máy/extension.
+ * có dữ liệu riêng.
  */
 
 import { connectDB } from "./db";
@@ -12,7 +12,7 @@ import { baseHeaders, buildCookieHeader, resolveFbCookies } from "./metaFetch";
 
 /**
  * Version Graph API cho phần hộp thư Messenger.
- * Mặc định v25.0 — khớp với bản extension đang chạy ổn định
+ * Mặc định v25.0.
  * (đọc conversations + gửi messages). Có thể override bằng biến môi trường.
  */
 const INBOX_GRAPH_VERSION = process.env.META_INBOX_GRAPH_VERSION || "v25.0";

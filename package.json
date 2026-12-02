@@ -7,9 +7,7 @@
     "build": "next build",
     "start": "next start -p 3001",
     "lint": "next lint",
-    "seed": "node scripts/seed-admin.mjs",
-    "pack:ext": "node scripts/pack-extension.mjs",
-    "check:emp": "node scripts/check-employee.mjs"
+    "seed": "node scripts/seed-admin.mjs"
   },
   "dependencies": {
     "@ant-design/icons": "^6.3.4",

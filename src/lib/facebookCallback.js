@@ -1,14 +1,16 @@
-import crypto from "crypto";
+import {
+  verifySignedState,
+  FB_OAUTH_STATE_COOKIE,
+} from "@/lib/oauthState";
 
 /**
- * Xử lý chung cho callback Facebook OAuth (code -> access token 60 ngày).
- * Dùng cho cả:
- *   - /api/care-camp/facebook/callback  (luồng popup của trang Care Camp)
- *   - /api/auth/facebook/callback      (luồng full-page)
+ * Xử lý callback Facebook OAuth (code -> access token 60 ngày).
+ *
+ * ⚠️ ĐÂY LÀ LUỒNG LẤY TOKEN DUY NHẤT của hệ thống: OAuth popup.
+ * Route: /api/care-camp/facebook/callback
  *
  * Điểm quan trọng: redirect_uri phải khớp CHÍNH XÁC với URI đã đăng ký trong
- * Meta Developers. Vì vậy cả 2 route trên đều dùng chung 1 helper để sinh
- * redirect_uri (xem lib/facebookAuth.js) và đều chấp nhận state.
+ * Meta Developers (xem lib/facebookAuth.js → getRedirectUri).
  */
 export async function handleFacebookCallback(
   req,
@@ -20,13 +22,25 @@ export async function handleFacebookCallback(
   const error = searchParams.get("error");
   const errorDesc = searchParams.get("error_description");
 
-  let stateData = {};
-  try {
-    stateData = JSON.parse(Buffer.from(state || "", "base64url").toString());
-  } catch {
-    /* ignore */
+  const stateData = verifySignedState(state) || {};
+
+  /**
+   * Chống CSRF / login CSRF: state phải (1) có chữ ký HMAC hợp lệ do server
+   * tự phát — attacker không thể tự dựng — và (2) nonce trong state phải
+   * khớp với cookie httpOnly `fb_oauth_state` mà server set lúc mở dialog.
+   *
+   * Nếu thiếu bất kỳ điều kiện nào → coi như yêu cầu không hợp lệ và dừng:
+   * KHÔNG đổi code, KHÔNG lưu token.
+   */
+  const cookieNonce = req.cookies?.get?.(FB_OAUTH_STATE_COOKIE)?.value || "";
+  const stateValid =
+    !!stateData.nonce && !!cookieNonce && stateData.nonce === cookieNonce;
+  if (!stateValid) {
+    const msg =
+      "Phiên OAuth không hợp lệ hoặc đã hết hạn (state không khớp). " +
+      "Hãy bấm lại nút lấy token để bắt đầu phiên mới.";
+    return popupHtml({ ok: false, message: msg });
   }
-  const isPopup = !!stateData.popup;
 
   if (error) {
     const msg = [
@@ -43,20 +57,17 @@ export async function handleFacebookCallback(
       .filter(Boolean)
       .join("\n");
 
-    if (isPopup) return popupHtml({ ok: false, message: msg });
-    return errorPage("Facebook từ chối cấp quyền", msg);
+    return popupHtml({ ok: false, message: msg });
   }
 
   if (!code) {
     const msg = "Không nhận được `code` từ Facebook.";
-    if (isPopup) return popupHtml({ ok: false, message: msg });
-    return errorPage("Thiếu mã xác thực", msg);
+    return popupHtml({ ok: false, message: msg });
   }
 
   if (!process.env.FB_APP_ID || !process.env.FB_APP_SECRET) {
     const msg = "FB_APP_ID hoặc FB_APP_SECRET chưa được đặt trong file .env.";
-    if (isPopup) return popupHtml({ ok: false, message: msg });
-    return errorPage("Thiếu cấu hình Facebook App", msg);
+    return popupHtml({ ok: false, message: msg });
   }
 
   let tokenData;
@@ -64,8 +75,7 @@ export async function handleFacebookCallback(
     tokenData = await exchangeCode(code, redirectUri);
   } catch (e) {
     const msg = `${e.message}\n\nThường do OAuth Redirect URI chưa khớp hoặc App Secret sai.\nRedirect URI cần đăng ký: ${redirectUri}`;
-    if (isPopup) return popupHtml({ ok: false, message: msg });
-    return errorPage("Không đổi được Access Token", msg);
+    return popupHtml({ ok: false, message: msg });
   }
 
   let employeeName = "";
@@ -75,28 +85,20 @@ export async function handleFacebookCallback(
       : "";
   } catch (e) {
     const msg = `Đã lấy được token nhưng không lưu được: ${e?.message || e}`;
-    if (isPopup) return popupHtml({ ok: false, message: msg });
-    return errorPage("Không lưu được Access Token", msg);
+    return popupHtml({ ok: false, message: msg });
   }
 
-  if (isPopup) {
-    const extra = extraPayload
-      ? await extraPayload(tokenData.accessToken)
-      : {};
-    return popupHtml({
-      ok: true,
-      employeeName,
-      expiresIn: tokenData.expiresIn,
-      token: tokenData.accessToken,
-      ...extra,
-    });
-  }
-
-  const appUrl =
-    process.env.NEXT_PUBLIC_APP_URL || new URL(req.url).origin;
-  return redirectTo(
-    `${appUrl}/care-camp?token=ok&expires=${tokenData.expiresIn}`
-  );
+  const extra = extraPayload
+    ? await extraPayload(tokenData.accessToken)
+    : {};
+  return popupHtml({
+    ok: true,
+    employeeName,
+    expiresIn: tokenData.expiresIn,
+    // KHÔNG gửi access token về client — client chỉ cần biết thành công
+    // và reload cấu hình từ server. Token đã lưu trong DB rồi.
+    ...extra,
+  });
 }
 
 /* ------------------------------------------------------------------ *
@@ -104,8 +106,7 @@ export async function handleFacebookCallback(
  * ------------------------------------------------------------------ */
 export function popupHtml(payload) {
   const json = JSON.stringify(payload).replace(/</g, "\\u003c");
-  return htmlResponse(`<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Care Camp</title>
-<style>body{font-family:'Segoe UI',system-ui;display:flex;align-items:center;justify-content:center;height:100vh;background:#f0f2f5;margin:0}
+  return htmlResponse(`<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Care Camp</title><style>body{font-family:'Segoe UI',system-ui;display:flex;align-items:center;justify-content:center;height:100vh;background:#f0f2f5;margin:0}
 .box{background:#fff;border-radius:12px;padding:32px;text-align:center;box-shadow:0 4px 20px rgba(0,0,0,.08);max-width:520px}
 h1{font-size:20px;margin:0 0 10px}
 pre{white-space:pre-wrap;text-align:left;font-size:12px;background:#f5f6f7;padding:12px;border-radius:8px;max-height:50vh;overflow:auto}</style></head>
@@ -119,7 +120,8 @@ ${payload.ok ? "<p>Đang đóng cửa sổ này…</p>" : `<pre>${escapeHtml(pay
   try { localStorage.setItem("fbTokenResult", JSON.stringify(data)); } catch(e) {}
   try {
     if (window.opener && !window.opener.closed) {
-      window.opener.postMessage({ type: "FB_TOKEN_RESULT", payload: data }, "*");
+      // Chỉ gửi về chính origin của ứng dụng — không dùng targetOrigin "*".
+      window.opener.postMessage({ type: "FB_TOKEN_RESULT", payload: data }, window.location.origin);
     }
   } catch(e) {}
   setTimeout(function(){ try { window.close(); } catch(e) {} }, 900);
@@ -135,20 +137,13 @@ h1{color:#fa383e;font-size:20px;margin:0 0 14px}
 pre{background:#f5f6f7;padding:14px;border-radius:8px;white-space:pre-wrap;font-size:13px;word-break:break-all}
 a.btn{display:inline-block;margin-top:16px;background:#f97316;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:700}</style>
 </head><body><div class="card"><h1>❌ ${escapeHtml(title)}</h1><pre>${escapeHtml(detail)}</pre>
-<a class="btn" href="/care-camp">← Về trang Tắt Camp Tự Động</a></div></body></html>`);
+<a class="btn" href="/settings">← Về trang Cấu Hình</a></div></body></html>`);
 }
 
 function htmlResponse(content) {
   return new Response(content, {
     status: 200,
     headers: { "Content-Type": "text/html; charset=utf-8" },
-  });
-}
-
-function redirectTo(url) {
-  return new Response(null, {
-    status: 302,
-    headers: { Location: url, "Cache-Control": "no-store" },
   });
 }
 
@@ -159,13 +154,14 @@ function escapeHtml(s) {
     .replace(/>/g, "&gt;");
 }
 
-/** Tạo state ngẫu nhiên (dùng chung cho cả 2 luồng). */
-export function createState(payload) {
-  return Buffer.from(
-    JSON.stringify({ ...payload, ts: Date.now() })
-  ).toString("base64url");
-}
-
-export function randomState() {
-  return crypto.randomBytes(16).toString("hex");
-}
+/* ------------------------------------------------------------------ *
+ *  state OAuth
+ * ------------------------------------------------------------------ *
+ * Hàm tạo/verify state đã chuyển sang lib/oauthState.js:
+ *   - createSignedState(payload) → state có chữ ký HMAC + nonce
+ *   - verifySignedState(state)   → payload đã xác thực (null nếu sai/hết hạn)
+ *   - peekPopupFlag(state)       → đọc cờ popup mà không cần xác thực
+ *
+ * KHÔNG dùng lại `Buffer.from(JSON.stringify(...)).toString("base64url")`
+ * để làm state — không có chữ ký nên không chống được CSRF.
+ */

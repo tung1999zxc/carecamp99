@@ -11,7 +11,6 @@ import { buildCookieHeader, CHROME_UA, baseHeaders, resolveFbCookies } from "./m
 import {
   formatMetaError,
   isLikelyMetaToken,
-  sanitizeMetaToken,
 } from "./metaToken";
 import { toObjectId } from "./objectId";
 
@@ -404,7 +403,7 @@ export async function resolveAccountToken(ownerKey, accountId) {
 export async function syncToken(row) {
   const token = row.accessToken;
   let me;
-  // Cookie phiên Facebook do extension lấy giúp — cần cho token app1 (EAAB…).
+  // Cookie phiên Facebook đã lưu trong DB (nếu có) — cần cho token app1 (EAAB…).
   const cookies = row.fbCookies || "";
   try {
     me = await graphOnce("me", token, { fields: "id,name" }, cookies);
@@ -558,56 +557,6 @@ export async function syncToken(row) {
   row.lastSyncAt = new Date();
   await row.save();
   return { count: found.size, warnings };
-}
-
-export async function addToken(ownerKey, { label, accessToken, makePrimary }) {
-  const token = sanitizeMetaToken(accessToken);
-  if (!isLikelyMetaToken(token)) {
-    throw new Error(
-      "Token không hợp lệ: định dạng không giống Access Token của Facebook (phải bắt đầu bằng EAA… và dài >= 40 ký tự)."
-    );
-  }
-  let me;
-  try {
-    me = await graphOnce("me", token, { fields: "id,name" });
-  } catch (e) {
-    const code = e?.metaError?.code;
-    throw new Error(
-      `${formatMetaError(e?.metaError?.message || e.message, code, "verify")}`
-    );
-  }
-
-  await connectDB();
-  let row = await FbToken.findOne({ ownerKey, accessToken: token });
-  if (!row) {
-    const count = await FbToken.countDocuments({ ownerKey });
-    row = await FbToken.create({
-      ownerKey,
-      label: String(label || "").trim() || `Nick ${count + 1}`,
-      accessToken: token,
-      fbUserId: me.id || "",
-      fbUserName: me.name || "",
-      isPrimary: false,
-    });
-  } else {
-    row.label = String(label || "").trim() || row.label;
-    row.fbUserId = me.id || row.fbUserId;
-    row.fbUserName = me.name || row.fbUserName;
-    row.lastError = "";
-    await row.save();
-  }
-
-  const hasPrimary = await FbToken.exists({ ownerKey, isPrimary: true, _id: { $ne: row._id } });
-  if (makePrimary || !hasPrimary) await setPrimaryToken(row);
-
-  try {
-    const result = await syncToken(row);
-    let message = `Đã lưu token của ${row.fbUserName || "nick này"}, kéo được ${result.count} tài khoản.`;
-    if (result.warnings.length) message += ` Một số BM báo: ${result.warnings[0]}`;
-    return { message };
-  } catch (e) {
-    return { message: `Đã lưu token nhưng chưa đồng bộ được: ${e.message}` };
-  }
 }
 
 export async function deleteToken(row) {

@@ -10,7 +10,7 @@ export default function AccountsPage() {
   const [msg, setMsg] = useState(null);
   const [form, setForm] = useState({ name: "", email: "", password: "", role: "mkt" });
   const [pw, setPw] = useState({ oldPassword: "", newPassword: "" });
-  const [profile, setProfile] = useState({ accessToken: "", accountIds: "" });
+  const [profile, setProfile] = useState({ accountIds: "" });
 
   const load = useCallback(async () => {
     const res = await fetch("/api/accounts", { cache: "no-store" });
@@ -22,7 +22,6 @@ export default function AccountsPage() {
     } else {
       setMe(data.me);
       setProfile({
-        accessToken: data.me.accessToken || "",
         accountIds: (data.me.accountIds || []).join(", "),
       });
     }
@@ -93,9 +92,77 @@ export default function AccountsPage() {
     const data = await readJson(res);
     setMsg(
       data.ok
-        ? { type: "green", text: "💾 Đã lưu token & tài khoản QC của bạn" }
+        ? { type: "green", text: "💾 Đã lưu danh sách tài khoản QC của bạn" }
         : { type: "red", text: data.error }
     );
+  }
+
+  /**
+   * Lấy Access Token qua popup OAuth Facebook — LUỒNG DUY NHẤT.
+   * (Xem /api/care-camp/facebook/login → .../callback)
+   */
+  const getTokenOAuth = async () => {
+    const popupWidth = 620;
+    const popupHeight = 720;
+    const left = window.screenX + (window.outerWidth - popupWidth) / 2;
+    const top = window.screenY + (window.outerHeight - popupHeight) / 2;
+
+    const popup = window.open(
+      "/api/care-camp/facebook/login",
+      "fb_oauth",
+      `width=${popupWidth},height=${popupHeight},left=${Math.round(left)},top=${Math.round(top)}`,
+    );
+
+    if (!popup) {
+      setMsg({ type: "red", text: "Trình duyệt chặn popup. Hãy cho phép popup cho trang này." });
+      return;
+    }
+
+    let done = false;
+    const finish = async (payload) => {
+      if (done) return;
+      done = true;
+      window.removeEventListener("message", onMessage);
+      clearInterval(timer);
+      try {
+        popup.close();
+      } catch {
+        /* ignore */
+      }
+      try {
+        localStorage.removeItem("fbTokenResult");
+      } catch {
+        /* ignore */
+      }
+      if (payload?.ok) {
+        setMsg({ type: "green", text: "✅ Đã lấy token tự động qua popup Facebook." });
+        await load();
+      } else {
+        setMsg({ type: "red", text: payload?.message || "Không lấy được token." });
+      }
+    };
+
+    const onMessage = (e) => {
+      if (e.origin !== window.location.origin) return;
+      if (e.data?.type === "FB_TOKEN_RESULT") finish(e.data.payload);
+    };
+    window.addEventListener("message", onMessage);
+
+    const timer = setInterval(() => {
+      if (popup.closed) {
+        try {
+          const raw = localStorage.getItem("fbTokenResult");
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            finish(parsed);
+          } else {
+            finish({ ok: false, message: "Đã đóng cửa sổ Facebook." });
+          }
+        } catch {
+          finish({ ok: false, message: "Đã đóng cửa sổ Facebook." });
+        }
+      }
+    }, 800);
   }
 
   return (
@@ -214,11 +281,31 @@ export default function AccountsPage() {
               <h2 className="card-title">🔑 Token & Tài Khoản QC Của Tôi</h2>
               <div className="mb15">
                 <label>Access Token</label>
-                <input
-                  type="password"
-                  value={profile.accessToken}
-                  onChange={(e) => setProfile({ ...profile, accessToken: e.target.value })}
-                />
+                <div className="row" style={{ alignItems: "center", gap: 10 }}>
+                  <input
+                    type="password"
+                    readOnly
+                    value={
+                      me.accessToken
+                        ? `••••••${String(me.accessToken).slice(-6)}`
+                        : ""
+                    }
+                    placeholder="Chưa có token — bấm nút bên dưới để lấy"
+                    style={{ flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-blue"
+                    style={{ whiteSpace: "nowrap" }}
+                    onClick={getTokenOAuth}
+                  >
+                    🔑 Lấy token tự động (popup Facebook)
+                  </button>
+                </div>
+                <p className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                  Đây là cách lấy Access Token duy nhất. Token được lưu thẳng vào
+                  hệ thống sau khi bạn đồng ý trên Facebook.
+                </p>
               </div>
               <div className="mb15">
                 <label>Danh sách ID tài khoản QC</label>

@@ -15,8 +15,7 @@ import {
   GRAPH_BASE,
 } from "./meta";
 import { baseHeaders, buildCookieHeader, resolveFbCookies } from "./metaFetch";
-import { accountTokenMap, bucketAccountTokens, ensureLegacyToken } from "./adAccountAdmin";
-import { isLikelyMetaToken } from "./metaToken";
+import { accountTokenMap, bucketAccountTokens } from "./adAccountAdmin";
 import {
   ADSETS_CACHE_TTL_MS,
   getCachedAdsets,
@@ -90,36 +89,19 @@ export async function getEmployeeSettings(ownerKey) {
 export async function saveEmployeeSettings(ownerKey, patch) {
   await connectDB();
 
-  if (patch.token !== undefined || patch.accounts !== undefined) {
+  // KHÔNG xử lý `patch.token` ở đây — token chỉ được ghi bởi OAuth callback
+  // (/api/care-camp/facebook/callback) sau khi đổi code thành công.
+  if (patch.accounts !== undefined) {
     const empPatch = {};
-    if (patch.token !== undefined) {
-      const raw = String(patch.token || "").trim();
-      // Chặn lưu giá trị rác (mật khẩu, "123456", ...) — nếu lưu, Meta sẽ báo
-      // "Invalid OAuth access token - Cannot parse access token" rất khó đoán.
-      if (raw && !isLikelyMetaToken(raw)) {
-        throw new Error(
-          "Token không hợp lệ: định dạng không giống Access Token của Facebook (phải bắt đầu bằng EAA… và dài >= 40 ký tự)."
-        );
-      }
-      empPatch.accessToken = raw;
-    }
-    if (patch.accounts !== undefined)
-      empPatch.accountIds = (patch.accounts || []).map((a) => {
-        const id = String(a.id || "").replace(/^act_/i, "").trim();
-        return `act_${id}`;
-      });
+    empPatch.accountIds = (patch.accounts || []).map((a) => {
+      const id = String(a.id || "").replace(/^act_/i, "").trim();
+      return `act_${id}`;
+    });
     await CareCampEmployee.findOneAndUpdate(
       { employeeKey: ownerKey },
       { $set: empPatch, $setOnInsert: { employeeKey: ownerKey } },
       { upsert: true }
     );
-    if (patch.token) {
-      try {
-        await ensureLegacyToken(ownerKey);
-      } catch (e) {
-        console.error("Đồng bộ token chính:", e);
-      }
-    }
   }
 
   const sPatch = {};

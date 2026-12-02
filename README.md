@@ -19,7 +19,7 @@ Chỉ cần điền:
 | Biến | Bắt buộc | Mô tả |
 |---|---|---|
 | `MONGODB_URI` | ✅ | Chuỗi kết nối MongoDB (Atlas/local) |
-| `FB_APP_ID` | ✅ | App ID từ Meta Developers (dùng cho nút "Lấy token bằng Facebook") |
+| `FB_APP_ID` | ✅ | App ID từ Meta Developers (dùng cho nút "Lấy token tự động" — popup OAuth) |
 | `FB_APP_SECRET` | ✅ | App Secret tương ứng |
 | `TELEGRAM_BOT_TOKEN` | ⬜ | Token bot từ @BotFather — chỉ làm fallback chung |
 | `TELEGRAM_CHAT_ID` | ⬜ | Chat ID fallback chung |
@@ -43,27 +43,28 @@ Admin tạo tài khoản nhân viên tại trang **Tài Khoản**.
 | Menu | Đường dẫn | Nội dung |
 |---|---|---|
 | 🏠 Trang Chủ | `/` | Tổng quan, nút quét tự động tắt ngay, sự kiện gần nhất |
-| ⚙️ Cấu Hình | `/settings` | TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID **riêng cho từng user** (lưu DB) |
+| ⚙️ Cấu Hình | `/settings` | **Access Token (popup OAuth)** + TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID **riêng cho từng user** (lưu DB) |
 | ✂️ Tắt Camp Tự Động | `/care-camp` | 2 tab: **📊 Bảng Chỉ Số** (nav-dashboard) + **✂️ Tự Động Tắt Nhóm** (nav-autopause) |
 | 📅 Báo Cáo Care Camp | `/care-camp/reports` | Admin đọc DB: tổng mỗi nhân viên, mở rộng chi tiết, modal chi tiết; tab "Nhân viên" |
 | 💬 Chat Bot | `/chatbot` | Hộp thư gộp các Page (nav-inbox) + log nhóm đã tắt/nâng ngưỡng đã gửi Telegram |
-| 👤 Tài Khoản | `/accounts` | Admin tạo/xoá/khoá tài khoản; nhân viên xem & sửa token + đổi mật khẩu |
+| 👤 Tài Khoản | `/accounts` | Admin tạo/xoá/khoá tài khoản; nhân viên lấy token (popup OAuth) + sửa danh sách tài khoản QC + đổi mật khẩu |
+| 💼 Tài Khoản QC | `/ad-accounts` | Sức khỏe tài khoản QC, nhóm, danh sách token đã lấy |
 
 ### Tab 📊 Bảng Chỉ Số
-- Nhập Access Token + danh sách ID tài khoản QC → tải nhóm đang chạy kèm chỉ số hôm nay:
+- Nhập danh sách ID tài khoản QC (token lấy qua popup OAuth ở mục Cấu Hình) → tải nhóm đang chạy kèm chỉ số hôm nay:
   tiêu, kết quả, giá/KQ, CPC, CPM, ngưỡng riêng từng nhóm.
 - 6 thẻ tổng quan, tìm kiếm, cột **"Vượt ngưỡng"** cảnh báo đỏ (dòng nền đỏ).
 - Nút **Tắt nhóm / Bật lại / Tắt cả chiến dịch**.
 
 ### Tab ✂️ Tự Động Tắt Nhóm
-- 3 ngưỡng chung: **tiêu > X** VÀ **giá/KQ > Y** VÀ **CPM > Z** → tắt nhóm (giống extension).
+- 3 ngưỡng chung: **tiêu > X** VÀ **giá/KQ > Y** VÀ **CPM > Z** → tắt nhóm.
 - Chế độ chỉ số: **CPR** / **CPL** (hội thoại inbox) / **CPC** (click link).
 - Tự nâng ngưỡng tiêu: `maxSpend mới = maxSpend cũ + maxPrice × số KQ tăng`.
 - Chọn nhóm → **"Lưu & bắt đầu giám sát"**, có nhật ký tự động tắt / nâng ngưỡng.
 
 ## 5. Luồng dữ liệu
 
-**Nhân viên MKT** vào `/care-camp`, nhập Token + ID tài khoản QC (lưu riêng theo tên nhân viên trong `careCampEmployees`):
+**Nhân viên MKT** vào `/care-camp`, lấy token qua popup OAuth + nhập danh sách ID tài khoản QC (lưu riêng theo tên nhân viên trong `careCampEmployees`):
 - Mở trang → hệ thống tự gọi Meta API, ghi snapshot từng nhóm + lưu báo cáo ngày vào DB (chạy nền, không hiện thông báo làm phiền).
 - Bấm "Tải nhóm quảng cáo" → cũng tự lưu lại.
 - Bấm Tắt/Bật nhóm → ghi lại ngay (cập nhật thời gian nhóm ngừng chạy).
@@ -121,15 +122,21 @@ vercel --prod
 
 1. Trong **Meta Developers → Settings → Basic → Valid OAuth Redirect URIs**, thêm
    `https://<domain-cua-ban>/api/care-camp/facebook/callback`.
-2. Mở trang **⚙️ Cấu Hình → Kết nối Facebook & lấy token** trên domain mới,
-   bấm **Kết nối Facebook** để cấp quyền `ads_read, ads_management, business_management`.
-3. Vào tab **🍪 Chỉ lấy cookie phiên Facebook** trong extension → lấy cookie →
-   gửi về domain Vercel (đổi *API base URL* trong tab Cấu hình của extension).
-4. Bật **giám sát** cho các nhóm cần theo dõi → cron sẽ tự quét mỗi phút.
+2. Mở trang **⚙️ Cấu Hình** trên domain mới, bấm **"Lấy token tự động (popup Facebook)"**
+   để cấp quyền `ads_read, ads_management, business_management, pages_show_list, pages_messaging`.
+3. Bật **giám sát** cho các nhóm cần theo dõi → cron sẽ tự quét mỗi phút.
 
-> 💡 Extension dùng header `Cookie` + `User-Agent` Chrome cho mọi lời gọi
-> Graph API — đây là điều kiện bắt buộc với token app1 (`EAAB…`).
-> Cookie được lưu trong MongoDB nên server Vercel dùng lại được.
+> 🔐 **OAuth popup là luồng lấy token DUY NHẤT** của hệ thống.
+> `state` được ký HMAC bằng `AUTH_SECRET` + nonce lưu trong cookie `httpOnly`
+> → chống được CSRF / login-CSRF (token của kẻ tấn công không thể bị ghi
+> nhầm vào tài khoản của nạn nhân).
+> Bắt buộc set `AUTH_SECRET` thật khi deploy — nếu để trống, secret mặc
+> định là `care-camp-default-secret` và attacker tự dựng được `state` hợp lệ.
+
+### Đăng ký nhân viên
+
+Nhân viên được admin tạo tại trang **👤 Tài Khoản**
+(`/accounts`), sau đó tự đăng nhập web tại `/login`.
 
 ## 7. Collections trong MongoDB
 

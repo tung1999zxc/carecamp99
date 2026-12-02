@@ -3,7 +3,6 @@ import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import {
-  addToken,
   dashboard,
   deleteToken,
   loadToken,
@@ -61,14 +60,7 @@ async function __POST(req) {
 
   try {
     let message = "Đã lưu.";
-    if (body.action === "add-token") {
-      const result = await addToken(ctx.ownerKey, {
-        label: body.label,
-        accessToken: body.accessToken,
-        makePrimary: !!body.makePrimary,
-      });
-      message = result.message;
-    } else if (body.action === "delete-token") {
+    if (body.action === "delete-token") {
       const row = await loadToken(body.tokenId, ctx.ownerKey, isAdmin);
       await deleteToken(row);
       message = "Đã gỡ token.";
@@ -84,7 +76,7 @@ async function __POST(req) {
     } else if (body.action === "sync-mine") {
       await connectDB();
       const rows = await FbToken.find({ ownerKey: ctx.ownerKey });
-      if (!rows.length) throw new Error("Chưa có token. Hãy thêm token của nick Facebook.");
+      if (!rows.length) throw new Error("Chưa có token. Hãy bấm 'Lấy token tự động' qua popup Facebook.");
       let total = 0;
       const problems = [];
       for (const row of rows) {

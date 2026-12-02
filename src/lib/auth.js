@@ -6,8 +6,14 @@ import { User } from "./models";
 const COOKIE_NAME = "cc_session";
 const MAX_AGE = 60 * 60 * 24 * 30; // 30 ngày
 
-function secret() {
-  const value = (process.env.AUTH_SECRET || "").trim();
+/**
+ * Secret dùng để ký HMAC.
+ *
+ * Dùng chung cho cả session cookie (`signSession`) và OAuth `state`
+ * (chống CSRF) — cùng một secret thì chỉ cần quản lý 1 chỗ.
+ */
+export function authSecret() {
+    const value = (process.env.AUTH_SECRET || "").trim();
   if (value) return value;
   // Cảnh báo khi deploy production mà quên set AUTH_SECRET — nếu không,
   // ai cũng đăng nhập được bằng cookie tự ký.
@@ -34,7 +40,7 @@ export function verifyPassword(password, stored) {
 
 export function signSession(payload) {
   const data = JSON.stringify(payload);
-  const sig = crypto.createHmac("sha256", secret()).update(data).digest("hex");
+  const sig = crypto.createHmac("sha256", authSecret()).update(data).digest("hex");
   return Buffer.from(`${data}.${sig}`).toString("base64url");
 }
 
@@ -44,7 +50,9 @@ export function verifySession(token) {
     const idx = raw.lastIndexOf(".");
     const data = raw.slice(0, idx);
     const sig = raw.slice(idx + 1);
-    const expect = crypto.createHmac("sha256", secret()).update(data).digest("hex");
+    const expect = crypto.createHmac("sha256", authSecret())
+      .update(data)
+      .digest("hex");
     if (sig !== expect) return null;
     return JSON.parse(data);
   } catch {

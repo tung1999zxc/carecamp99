@@ -56,7 +56,7 @@ export const GET = withJsonErrors(async function GET(req) {
       const cached = getCachedAdAccounts(token);
       let accounts = cached;
       if (!accounts) {
-        // Cookie phiên Facebook đã lưu (extension lấy giúp) — cần cho token EAAB.
+        // Cookie phiên Facebook đã lưu — cần cho token EAAB.
         const cookies = await getSavedCookies(ctx.ownerKey, token);
         accounts = await fetchAdAccounts(token, cookies);
         setCachedAdAccounts(token, accounts);
@@ -100,7 +100,7 @@ export const GET = withJsonErrors(async function GET(req) {
  * Gọi Meta lấy danh sách tài khoản QC.
  * Lỗi được gắn `metaError` để tầng trên dịch sang thông báo tiếng Việt.
  *
- * `cookies` là cookie phiên Facebook do extension lấy giúp — token app1
+ * `cookies` là cookie phiên Facebook đã lưu — token app1
  * (EAAB…) của Meta được kiểm tra ở tầng phiên đăng nhập, thiếu cookie thì
  * Meta trả code 1 "Invalid request." dù token vẫn còn hạn.
  */

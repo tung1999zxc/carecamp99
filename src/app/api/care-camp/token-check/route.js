@@ -10,22 +10,25 @@ import { getRedirectUri } from "@/lib/facebookAuth";
 export const dynamic = "force-dynamic";
 
 /**
- * Kiểm tra Access Token: quyền, hạn dùng, và các TKQC user truy cập được.
- * GET /api/care-camp/token-check?token=EAAB...   (kiểm tra 1 token cụ thể)
- * GET /api/care-camp/token-check                 (kiểm tra token đang lưu của nhân viên)
+ * Kiểm tra Access Token đang lưu của nhân viên: quyền, hạn dùng, và các TKQC
+ * user truy cập được.
+ * GET /api/care-camp/token-check?mode=probe   (chỉ dòng Redirect URI, không cần token)
+ * GET /api/care-camp/token-check               (kiểm tra token đang lưu)
+ *
+ * KHÔNG nhận token từ client: token chỉ đến từ OAuth callback
+ * (/api/care-camp/facebook/callback) — luồng lấy token duy nhất.
  */
 async function __GET(req) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: "Chưa đăng nhập" }, { status: 401 });
 
   const url = new URL(req.url);
-  const token = url.searchParams.get("token") || "";
-  const probe = token === "probe";
+  const probe = url.searchParams.get("mode") === "probe";
 
   const appId = process.env.FB_APP_ID || "";
   const appSecret = process.env.FB_APP_SECRET || "";
   // debug_token với app|secret cho phép debug mọi token (kể cả token của app khác)
-  const appToken = appId && appSecret ? `${appId}|${appSecret}` : token;
+  const appToken = appId && appSecret ? `${appId}|${appSecret}` : "";
 
   // Chỉ dòng Redirect URI (không cần token thật)
   if (probe) {
@@ -38,18 +41,18 @@ async function __GET(req) {
     });
   }
 
-  // Không truyền token -> dùng token đang lưu của nhân viên
-  let targetToken = token;
-  let ownerKey = "";
-  if (!targetToken) {
-    const ctx = await getOwnerContext(user);
-    targetToken = ctx.token || "";
-    ownerKey = ctx.ownerKey || "";
-  } else {
-    ownerKey = (await getOwnerContext(user))?.ownerKey || "";
-  }
+  // Dùng token đang lưu của nhân viên
+  const ctx = await getOwnerContext(user);
+  const targetToken = ctx.token || "";
+  const ownerKey = ctx.ownerKey || "";
   if (!targetToken)
     return NextResponse.json({ error: "Thiếu token" }, { status: 400 });
+  if (!appToken) {
+    return NextResponse.json(
+      { error: "Thiếu FB_APP_ID/FB_APP_SECRET trong .env" },
+      { status: 400 }
+    );
+  }
 
   const cookieHeader = buildCookieHeader(
     await resolveFbCookies(ownerKey, targetToken)
