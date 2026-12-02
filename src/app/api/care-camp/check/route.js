@@ -35,6 +35,8 @@ async function __GET(req) {
     (!!cronSecret && authHeader === cronSecret) ||
     (!cronSecret && isVercelCron);
   const force = url.searchParams.get("fresh") === "1";
+  // ⭐ readOnly=1 → chỉ đọc chỉ số (KHÔNG nâng ngưỡng, KHÔNG tắt/bật nhóm).
+  const readOnly = url.searchParams.get("readOnly") === "1";
   const accountIds = cleanIds(url.searchParams.get("ids"));
 
   if (!isCron) {
@@ -58,10 +60,12 @@ async function __GET(req) {
       const { actions, skipped, data } = await scanEmployee(settings, {
         force,
         accountIds,
+        readOnly,
       });
       return NextResponse.json({
         ok: true,
         skipped: !!skipped,
+        readOnly,
         checkedAt: new Date().toISOString(),
         employeesChecked: skipped ? 0 : 1,
         actions,

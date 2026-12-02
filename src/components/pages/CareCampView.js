@@ -51,17 +51,56 @@ function extractTag(name) {
   return m ? m[1].toUpperCase() : "";
 }
 
-/** Chọn chỉ số kết quả: CPC > CPL > CPR (giống logic extension) */
-function pickResult(metrics, useCpl, useCpc, optimizationGoal) {
-  if (useCpc && metrics.inlineLinkClicks > 0)
-    return { count: metrics.inlineLinkClicks, label: "CPC" };
-  if (useCpl && metrics.conversations > 0)
-    return { count: metrics.conversations, label: "CPL" };
-  if (metrics.conversations > 0)
-    return { count: metrics.conversations, label: "CPR" };
-  if (optimizationGoal === "LINK_CLICKS" && metrics.inlineLinkClicks > 0)
-    return { count: metrics.inlineLinkClicks, label: "CPC" };
-  return { count: 0, label: "CPR" };
+/**
+ * Chọn chỉ số kết quả (giống logic extension).
+ * @param {object} metrics
+ * @param {boolean} useCpl
+ * @param {boolean} useCpc
+ * @param {string} optimizationGoal
+ * @param {number|null} inboxCount  số hội thoại Inbox theo tag (null = chưa xác định)
+ * @param {boolean} useCpcCombo
+ */
+function pickResult(
+  metrics,
+  useCpl,
+  useCpc,
+  optimizationGoal,
+  inboxCount = null,
+  useCpcCombo = false,
+) {
+  let count = 0;
+  let label = "Tin nhắn";
+
+  if (metrics.conversations > 0) {
+    count = metrics.conversations;
+    label = "Tin nhắn";
+  }
+  if (count === 0 && optimizationGoal === "LINK_CLICKS") {
+    if (metrics.inlineLinkClicks > 0) {
+      count = metrics.inlineLinkClicks;
+      label = "Click Link";
+    }
+  }
+
+  if (useCpcCombo) {
+    if (useCpl && inboxCount != null) {
+      count = inboxCount;
+      label = "Hội thoại (Inbox)";
+    }
+  } else if (useCpc) {
+    if (metrics.inlineLinkClicks > 0) {
+      count = metrics.inlineLinkClicks;
+      label = "Click Link";
+    } else if (useCpl && inboxCount != null && inboxCount > 0) {
+      count = inboxCount;
+      label = "Hội thoại (Inbox)";
+    }
+  } else if (useCpl && inboxCount != null) {
+    count = inboxCount;
+    label = "Hội thoại (Inbox)";
+  }
+
+  return { count, label };
 }
 
 function calcPrice(metrics, result) {
@@ -105,8 +144,10 @@ export default function CareCampPage() {
   const [maxSpend, setMaxSpend] = useState(10000);
   const [maxPrice, setMaxPrice] = useState(12000);
   const [maxCpm, setMaxCpm] = useState(50000);
+  const [maxCpc, setMaxCpc] = useState(800);
   const [useCpl, setUseCpl] = useState(false);
   const [useCpc, setUseCpc] = useState(false);
+  const [useCpcCombo, setUseCpcCombo] = useState(false);
   const [pauseCampaignToo, setPauseCampaignToo] = useState(false);
   const [running, setRunning] = useState(false);
   const [monitored, setMonitored] = useState([]);
@@ -154,8 +195,10 @@ export default function CareCampPage() {
       setMaxSpend(d.maxSpend ?? 10000);
       setMaxPrice(d.maxPrice ?? 12000);
       setMaxCpm(d.maxCpm ?? 50000);
+      setMaxCpc(d.maxCpc ?? 800);
       setUseCpl(!!d.useCpl);
       setUseCpc(!!d.useCpc);
+      setUseCpcCombo(!!d.useCpcCombo);
       setPauseCampaignToo(!!d.pauseCampaignToo);
       setRunning(!!d.running);
       setHasToken(!!d.hasToken);
@@ -440,8 +483,10 @@ export default function CareCampPage() {
           maxSpend,
           maxPrice,
           maxCpm,
+          maxCpc,
           useCpl,
           useCpc,
+          useCpcCombo,
           pauseCampaignToo,
           ...extra,
         };
@@ -468,7 +513,7 @@ export default function CareCampPage() {
         setSaving(false);
       }
     },
-    [maxSpend, maxPrice, maxCpm, useCpl, useCpc, pauseCampaignToo],
+    [maxSpend, maxPrice, maxCpm, maxCpc, useCpl, useCpc, useCpcCombo, pauseCampaignToo],
   );
 
   /* ---------------- Bắt đầu / dừng giám sát ---------------- */
@@ -499,6 +544,7 @@ export default function CareCampPage() {
           maxSpend: local.maxSpend || conf?.maxSpend || maxSpend,
           maxPrice: local.maxPrice || conf?.maxPrice || maxPrice,
           maxCpm: local.maxCpm || conf?.maxCpm || maxCpm,
+          maxCpc: local.maxCpc || conf?.maxCpc || maxCpc,
         };
       });
     // Giữ lại cấu hình riêng của các nhóm đang giám sát mà lần này không tick
@@ -571,6 +617,32 @@ export default function CareCampPage() {
       await loadSettings();
       await loadLogs();
       await loadAutoPaused(true);
+    } catch (e) {
+      console.error(e);
+      message.error(e?.message || "Lỗi khi quét.");
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  /* ---------------- Quét chỉ đọc (KHÔNG nâng ngưỡng / không tắt nhóm) ---- */
+  const runCheckReadOnly = async () => {
+    setChecking(true);
+    try {
+      const ids = (accountsTextRef.current || "")
+        .split(/[\s,;]+/)
+        .map((s) => s.replace(/^act_/i, "").trim())
+        .filter(Boolean);
+      const qs = new URLSearchParams({ fresh: "1", readOnly: "1" });
+      if (ids.length) qs.set("ids", ids.join(","));
+      const res = await fetch(`${API_CHECK}?${qs}`, { cache: "no-store" });
+      const data = await readJson(res);
+      if (!res.ok) throw new Error(data.error || "Lỗi khi quét.");
+      const flat = flattenAdsets(data.data);
+      if (flat.length) setRows(flat);
+      message.success(
+        "Đã đọc chỉ số (chỉ đọc) — không nâng ngưỡng, không tắt/bật nhóm nào.",
+      );
     } catch (e) {
       console.error(e);
       message.error(e?.message || "Lỗi khi quét.");
@@ -652,6 +724,7 @@ export default function CareCampPage() {
           maxSpend,
           maxPrice,
           maxCpm,
+          maxCpc,
         };
         const updated = { ...base, ...patch, adsetId };
         if (exists)
@@ -661,13 +734,20 @@ export default function CareCampPage() {
         return [...prev, updated];
       });
     },
-    [maxSpend, maxPrice, maxCpm],
+    [maxSpend, maxPrice, maxCpm, maxCpc],
   );
 
   /* ---------------- Dữ liệu bảng đã enrich ---------------- */
   const enriched = useMemo(() => {
     return rows.map((r) => {
-      const result = pickResult(r.metrics, useCpl, useCpc, r.optimizationGoal);
+      const result = pickResult(
+        r.metrics,
+        useCpl,
+        useCpc,
+        r.optimizationGoal,
+        null,
+        useCpcCombo,
+      );
       const price = calcPrice(r.metrics, result);
       const cpc =
         r.metrics.inlineLinkClicks > 0
@@ -680,15 +760,21 @@ export default function CareCampPage() {
       const limitSpend = local.maxSpend || conf?.maxSpend || maxSpend;
       const limitPrice = local.maxPrice || conf?.maxPrice || maxPrice;
       const limitCpm = local.maxCpm || conf?.maxCpm || maxCpm;
+      const limitCpc = local.maxCpc || conf?.maxCpc || maxCpc;
 
+      // ⭐ Điều kiện TẮT (khớp backend):
+      //   Thường:      spend > maxSpend && price > maxPrice && cpm > maxCpm
+      //   Kết hợp CPC: spend > maxSpend && price > maxPrice && cpc > maxCpc && cpm > maxCpm
       const priceBreached = result.count === 0 || price > limitPrice;
-      const cpcBreached = useCpc
-        ? r.metrics.inlineLinkClicks === 0 || cpc > limitPrice
-        : priceBreached;
-      const breached =
-        r.metrics.spend > limitSpend &&
-        (useCpc ? cpcBreached : priceBreached) &&
-        r.metrics.cpm > limitCpm;
+      const cpcBreached =
+        r.metrics.inlineLinkClicks === 0 || cpc > limitCpc;
+      const spendOk = r.metrics.spend > limitSpend;
+      const cpmOk = r.metrics.cpm > limitCpm;
+      const breached = useCpcCombo
+        ? spendOk && priceBreached && cpcBreached && cpmOk
+        : useCpc
+          ? spendOk && cpcBreached && cpmOk
+          : spendOk && priceBreached && cpmOk;
 
       // So sánh với lần quét trước (để hiển thị mức tăng KQ)
       const prev = prevResults[String(r.adsetId)];
@@ -706,6 +792,7 @@ export default function CareCampPage() {
         limitSpend,
         limitPrice,
         limitCpm,
+        limitCpc,
         breached,
         delta,
         tag: extractTag(r.name),
@@ -715,11 +802,13 @@ export default function CareCampPage() {
     rows,
     useCpl,
     useCpc,
+    useCpcCombo,
     monitored,
     candidateLimits,
     maxSpend,
     maxPrice,
     maxCpm,
+    maxCpc,
     prevResults,
   ]);
 
@@ -784,6 +873,7 @@ export default function CareCampPage() {
           limitSpend: conf.maxSpend || maxSpend,
           limitPrice: conf.maxPrice || maxPrice,
           limitCpm: conf.maxCpm || maxCpm,
+          limitCpc: conf.maxCpc || maxCpc,
           breached: false,
           delta: null,
           delivering: false,
@@ -793,7 +883,7 @@ export default function CareCampPage() {
       });
 
     return [...base, ...missing];
-  }, [enriched, monitored, maxSpend, maxPrice, maxCpm]);
+  }, [enriched, monitored, maxSpend, maxPrice, maxCpm, maxCpc]);
 
   /* ---------------- Cột bảng ---------------- */
   const columns = useMemo(
@@ -973,7 +1063,7 @@ export default function CareCampPage() {
         ),
       },
       {
-        title: "Ngưỡng (tiền | giá | CPM)",
+        title: "Ngưỡng (tiền | giá | CPM | CPC)",
         key: "limits",
         width: 250,
         render: (_, r) => (
@@ -1004,6 +1094,16 @@ export default function CareCampPage() {
               value={r.limitCpm}
               onChange={(v) =>
                 updateRowConfig(r.adsetId, { maxCpm: Number(v) || 0 })
+              }
+              formatter={(v) => `${v}`.replace(/\B(?=(\d{3})+(?!\d))/g, ".")}
+              parser={(v) => v.replace(/\./g, "")}
+            />
+            <InputNumber
+              size="small"
+              style={{ width: 66 }}
+              value={r.limitCpc}
+              onChange={(v) =>
+                updateRowConfig(r.adsetId, { maxCpc: Number(v) || 0 })
               }
               formatter={(v) => `${v}`.replace(/\B(?=(\d{3})+(?!\d))/g, ".")}
               parser={(v) => v.replace(/\./g, "")}
@@ -1268,6 +1368,23 @@ export default function CareCampPage() {
               formatter={(v) => `${v}`.replace(/\B(?=(\d{3})+(?!\d))/g, ".")}
               parser={(v) => v.replace(/\./g, "")}
             />
+            <InputNumber
+              size="small"
+              style={{ width: 66 }}
+              placeholder="CPC"
+              value={r.limitCpc}
+              onChange={(v) =>
+                setCandidateLimits((prev) => ({
+                  ...prev,
+                  [String(r.adsetId)]: {
+                    ...(prev[String(r.adsetId)] || {}),
+                    maxCpc: Number(v) || 0,
+                  },
+                }))
+              }
+              formatter={(v) => `${v}`.replace(/\B(?=(\d{3})+(?!\d))/g, ".")}
+              parser={(v) => v.replace(/\./g, "")}
+            />
           </Space>
         ),
       },
@@ -1404,12 +1521,13 @@ export default function CareCampPage() {
         ),
       },
       {
-        title: "Ngưỡng (Tiền / Giá / CPM)",
+        title: "Ngưỡng (Tiền / Giá / CPM / CPC)",
         key: "limits",
-        width: 230,
+        width: 250,
         render: (_, r) => (
           <span style={{ fontFamily: "monospace", fontSize: 11, color: "#334155" }}>
-            {money(r.limitSpend)} / {money(r.limitPrice)} / {money(r.limitCpm)}
+            {money(r.limitSpend)} / {money(r.limitPrice)} / {money(r.limitCpm)}{" "}
+            / {money(r.limitCpc)}
           </span>
         ),
       },
@@ -1976,6 +2094,15 @@ export default function CareCampPage() {
             >
               Làm mới chỉ số
             </Button>
+            <Tooltip title="Chỉ đọc chỉ số — KHÔNG nâng ngưỡng, KHÔNG tắt/bật nhóm.">
+              <Button
+                icon={<SearchOutlined />}
+                loading={checking}
+                onClick={runCheckReadOnly}
+              >
+                Xem chỉ số
+              </Button>
+            </Tooltip>
             <Button
               type="primary"
               icon={<ThunderboltOutlined />}
@@ -2175,6 +2302,22 @@ export default function CareCampPage() {
               </div>
               <div>
                 <label
+                  style={{ fontSize: 12, fontWeight: 700, color: "#be123c" }}
+                >
+                  4. CPC &gt; (VNĐ) — chỉ dùng ở chế độ Kết hợp CPC
+                </label>
+                <InputNumber
+                  style={{ width: "100%", marginTop: 4 }}
+                  value={maxCpc}
+                  onChange={(v) => setMaxCpc(Number(v) || 0)}
+                  formatter={(v) =>
+                    `${v}`.replace(/\B(?=(\d{3})+(?!\d))/g, ".")
+                  }
+                  parser={(v) => v.replace(/\./g, "")}
+                />
+              </div>
+              <div>
+                <label
                   style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}
                 >
                   Chế độ chỉ số
@@ -2194,7 +2337,7 @@ export default function CareCampPage() {
                       onChange={setUseCpl}
                     />{" "}
                     <span style={{ color: "#0e7490" }}>
-                      Dùng CPL (hội thoại inbox)
+                      Dùng CPL (hội thoại inbox theo tag [N1])
                     </span>
                   </span>
                   <span style={{ fontSize: 12 }}>
@@ -2205,6 +2348,16 @@ export default function CareCampPage() {
                     />{" "}
                     <span style={{ color: "#0e7490" }}>
                       Dùng CPC (click link)
+                    </span>
+                  </span>
+                  <span style={{ fontSize: 12 }}>
+                    <Switch
+                      size="small"
+                      checked={useCpcCombo}
+                      onChange={setUseCpcCombo}
+                    />{" "}
+                    <span style={{ color: "#be123c" }}>
+                      Kết hợp CPC (4 điều kiện)
                     </span>
                   </span>
                   <span style={{ fontSize: 12 }}>
@@ -2233,9 +2386,22 @@ export default function CareCampPage() {
               }}
             >
               💡 Nhóm bị tắt khi <b>ĐỒNG THỜI</b>: tiêu &gt; ngưỡng tiền{" "}
-              <b>VÀ</b> giá /KQ &gt; ngưỡng giá <b>VÀ</b> CPM &gt; ngưỡng CPM.
-              Khi số kết quả tăng lên, ngưỡng tiêu tự động được nâng thêm{" "}
+              <b>VÀ</b> giá /KQ &gt; ngưỡng giá <b>VÀ</b> CPM &gt; ngưỡng CPM
+              {useCpcCombo ? (
+                <>
+                  {" "}
+                  <b>VÀ</b> CPC &gt; ngưỡng CPC
+                </>
+              ) : null}
+              . Khi số kết quả tăng lên, ngưỡng tiêu tự động được nâng thêm{" "}
               <b>ngưỡng giá × số KQ tăng</b>.
+              <br />
+              ♻️ <b>Bật lại</b> nhóm đã tắt tự động: KHÔNG xét CPM, chỉ cần{" "}
+              <b>giá/KQ mới ≤ ngưỡng giá HOẶC tổng tiêu ≤ ngưỡng tiêu</b>.
+              <br />
+              📅 <b>Sang ngày mới</b>: tự động reset mốc đếm KQ, đưa ngưỡng riêng
+              của từng nhóm về ngưỡng chung và xoá danh sách nhóm đã tắt tự
+              động của hôm qua (không bật lại).
             </div>
 
             <Space style={{ marginTop: 12 }} wrap>

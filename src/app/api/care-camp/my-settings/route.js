@@ -48,13 +48,15 @@ async function __PUT(req) {
     );
   if (body.monitored !== undefined) patch.monitored = body.monitored;
   if (body.prevResults !== undefined) patch.prevResults = body.prevResults;
-  ["maxSpend", "maxPrice", "maxCpm"].forEach((k) => {
+  ["maxSpend", "maxPrice", "maxCpm", "maxCpc"].forEach((k) => {
     if (body[k] !== undefined && body[k] !== null && body[k] !== "")
       patch[k] = Number(body[k]);
   });
-  ["useCpl", "useCpc", "pauseCampaignToo", "running"].forEach((k) => {
-    if (typeof body[k] === "boolean") patch[k] = body[k];
-  });
+  ["useCpl", "useCpc", "useCpcCombo", "pauseCampaignToo", "running"].forEach(
+    (k) => {
+      if (typeof body[k] === "boolean") patch[k] = body[k];
+    }
+  );
 
   let saved;
   try {
@@ -69,7 +71,11 @@ async function __PUT(req) {
   // Đồng bộ cấu hình riêng từng nhóm (dùng cho trang Cấu hình)
   if (patch.monitored !== undefined) {
     try {
-      await syncAdsetConfigs(ctx.ownerKey, patch.monitored);
+      await syncAdsetConfigs(ctx.ownerKey, patch.monitored, {
+        maxPrice: patch.maxPrice ?? saved.maxPrice,
+        maxCpm: patch.maxCpm ?? saved.maxCpm,
+        maxCpc: patch.maxCpc ?? saved.maxCpc,
+      });
     } catch (e) {
       console.error("Lỗi đồng bộ cấu hình nhóm:", e);
     }

@@ -27,11 +27,34 @@ import {
 } from "./careCampCache";
 import { sendTelegram } from "./telegram";
 import { todayKey } from "./utils";
+import {
+  ACTIVE_STATES,
+  CHANNEL_CLICK,
+  CHANNEL_INBOX,
+  CHANNEL_MESSAGES,
+  CHANNEL_UNKNOWN,
+  DEFAULT_MAX_CPC,
+  MAX_AUTO_PAUSED,
+  canResume,
+  isCampaignActive,
+} from "./campCore";
+import { countInboxConversationsByTag, getInboxTagIndex } from "./campInbox";
+import {
+  acquireRaiseLock,
+  applyGlobalThresholdsToGroups,
+  migrateLegacyPrevMap,
+  purgeStaleAutoPaused,
+  releaseRaiseLock,
+  rolloverDayIfNeeded,
+  setAdsetConfig,
+  setPrevForAdset,
+} from "./campState";
 
 export const DEFAULTS = {
   maxSpend: 10000,
   maxPrice: 12000,
   maxCpm: 50000,
+  maxCpc: DEFAULT_MAX_CPC,
 };
 
 function toNumber(v) {
@@ -77,13 +100,19 @@ export async function getEmployeeSettings(ownerKey) {
     maxSpend: s?.maxSpend ?? DEFAULTS.maxSpend,
     maxPrice: s?.maxPrice ?? DEFAULTS.maxPrice,
     maxCpm: s?.maxCpm ?? DEFAULTS.maxCpm,
+    maxCpc: s?.maxCpc ?? DEFAULTS.maxCpc,
     useCpl: !!s?.useCpl,
     useCpc: !!s?.useCpc,
+    useCpcCombo: !!s?.useCpcCombo,
     pauseCampaignToo: !!s?.pauseCampaignToo,
     running: !!s?.isRunning,
     monitored: Array.isArray(s?.monitored) ? s.monitored : [],
     autoPaused: Array.isArray(s?.autoPaused) ? s.autoPaused : [],
     prevResults: s?.prevResults || {},
+    prevInbox: s?.prevInbox || {},
+    prevMessages: s?.prevMessages || {},
+    prevClick: s?.prevClick || {},
+    dayKey: s?.dayKey || "",
     lastRunAt: s?.lastRunAt || null,
   };
 }
@@ -107,11 +136,11 @@ export async function saveEmployeeSettings(ownerKey, patch) {
   }
 
   const sPatch = {};
-  ["maxSpend", "maxPrice", "maxCpm"].forEach((k) => {
+  ["maxSpend", "maxPrice", "maxCpm", "maxCpc"].forEach((k) => {
     if (patch[k] !== undefined && patch[k] !== null && patch[k] !== "")
       sPatch[k] = toNumber(patch[k]);
   });
-  ["useCpl", "useCpc", "pauseCampaignToo"].forEach((k) => {
+  ["useCpl", "useCpc", "useCpcCombo", "pauseCampaignToo"].forEach((k) => {
     if (typeof patch[k] === "boolean") sPatch[k] = patch[k];
   });
   if (patch.running !== undefined) sPatch.isRunning = !!patch.running;
@@ -126,8 +155,33 @@ export async function saveEmployeeSettings(ownerKey, patch) {
       maxSpend: toNumber(m.maxSpend),
       maxPrice: toNumber(m.maxPrice),
       maxCpm: toNumber(m.maxCpm),
+      maxCpc: toNumber(m.maxCpc),
     }));
   if (patch.prevResults !== undefined) sPatch.prevResults = patch.prevResults;
+
+  // ⭐ (K) LAN NGƯỠNG CHUNG xuống các nhóm CHƯA TỰ ĐẶT ngưỡng riêng.
+  //   Nhóm có cờ `__custom` (user đã TAY đặt) → GIỮ NGUYÊN.
+  //   maxSpend KHÔNG ghi đè (nó được hệ thống nâng theo số KQ mới).
+  const globalChanged =
+    sPatch.maxSpend !== undefined ||
+    sPatch.maxPrice !== undefined ||
+    sPatch.maxCpm !== undefined ||
+    sPatch.maxCpc !== undefined;
+  if (globalChanged) {
+    try {
+      const cur = await CampSettings.findOne({ ownerKey })
+        .select("maxSpend maxPrice maxCpm maxCpc")
+        .lean();
+      await applyGlobalThresholdsToGroups(ownerKey, {
+        maxSpend: sPatch.maxSpend ?? cur?.maxSpend ?? DEFAULTS.maxSpend,
+        maxPrice: sPatch.maxPrice ?? cur?.maxPrice ?? DEFAULTS.maxPrice,
+        maxCpm: sPatch.maxCpm ?? cur?.maxCpm ?? DEFAULTS.maxCpm,
+        maxCpc: sPatch.maxCpc ?? cur?.maxCpc ?? DEFAULTS.maxCpc,
+      });
+    } catch (e) {
+      console.error("Lỗi lan ngưỡng chung xuống các nhóm:", e);
+    }
+  }
 
   await CampSettings.findOneAndUpdate(
     { ownerKey },
@@ -137,7 +191,6 @@ export async function saveEmployeeSettings(ownerKey, patch) {
 
   return getEmployeeSettings(ownerKey);
 }
-
 const ZERO_DECIMAL = new Set([
   "VND", "JPY", "KRW", "CLP", "PYG", "VUV",
   "XAF", "XOF", "XPF", "BIF", "DJF", "GNF", "KMF", "MGA", "RWF", "UGX",
@@ -361,30 +414,122 @@ export function extractMetrics(adset) {
   };
 }
 
-/** CPC > CPL > CPR (giống extension) */
-export function pickResult(metrics, useCpl, useCpc, optimizationGoal = "") {
-  if (useCpc && metrics.inlineLinkClicks > 0)
-    return { count: metrics.inlineLinkClicks, type: "cpc", label: "CPC (Click Link)" };
-  if (useCpl && metrics.conversations > 0)
-    return { count: metrics.conversations, type: "cpl", label: "CPL (Hội thoại)" };
-  if (metrics.conversations > 0)
-    return { count: metrics.conversations, type: "cpr", label: "CPR (Hội thoại)" };
-  if (optimizationGoal === "LINK_CLICKS" && metrics.inlineLinkClicks > 0)
-    return { count: metrics.inlineLinkClicks, type: "cpc", label: "CPC (Click Link)" };
-  return { count: 0, type: "cpr", label: "Hội thoại" };
+/**
+ * Chọn chỉ số kết quả + kênh số dùng để NÂNG NGƯỡNG.
+ *
+ * `count`/`label` — dùng cho HIỂN THỊ và tính giá (giữ nguyên hành vi bảng).
+ * `raiseCount`/`channel` — số & kênh dùng để NÂNG NGƯỠNG:
+ *   - "inbox"    : số hội thoại Inbox thật (chế độ CPL)
+ *   - "messages" : số Tin nhắn của Meta insights (chế độ CPR/mặc định)
+ *   - "click"    : số Click Link (chế độ CPC)
+ *   - "unknown"  : KHÔNG xác định được số KQ đáng tin cậy (VD bật CPL nhưng
+ *                  nhóm không có tag [N1] hoặc cache inbox chưa sẵn sàng)
+ *                  → KHÔNG nâng ngưỡng, KHÔNG ghi mốc (chờ lần sau).
+ *
+ * @param {object} metrics
+ * @param {boolean} useCpl
+ * @param {boolean} useCpc
+ * @param {string} optimizationGoal
+ * @param {number|null} inboxCount  số hội thoại Inbox theo tag (null = chưa xác định)
+ * @param {boolean} useCpcCombo
+ */
+export function pickResult(
+  metrics,
+  useCpl = false,
+  useCpc = false,
+  optimizationGoal = "",
+  inboxCount = null,
+  useCpcCombo = false
+) {
+  let count = 0;
+  let label = "Tin nhắn";
+
+  if (metrics?.conversations > 0) {
+    count = metrics.conversations;
+    label = "Tin nhắn";
+  }
+
+  if (count === 0 && optimizationGoal === "LINK_CLICKS") {
+    if (metrics?.inlineLinkClicks > 0) {
+      count = metrics.inlineLinkClicks;
+      label = "Click Link";
+    }
+  }
+
+  // Kênh số mặc định (không ở chế độ CPL) — suy ra từ nhãn đã chọn.
+  let channel =
+    label === "Click Link" ? CHANNEL_CLICK : CHANNEL_MESSAGES;
+
+  if (useCpcCombo) {
+    if (useCpl && inboxCount != null) {
+      count = inboxCount;
+      label = "Hội thoại (Inbox)";
+      channel = CHANNEL_INBOX;
+    }
+  } else if (useCpc) {
+    if (metrics?.inlineLinkClicks > 0) {
+      count = metrics.inlineLinkClicks;
+      label = "Click Link";
+      channel = CHANNEL_CLICK;
+    } else if (useCpl && inboxCount != null && inboxCount > 0) {
+      count = inboxCount;
+      label = "Hội thoại (Inbox)";
+      channel = CHANNEL_INBOX;
+    }
+  } else if (useCpl && inboxCount != null) {
+    count = inboxCount;
+    label = "Hội thoại (Inbox)";
+    channel = CHANNEL_INBOX;
+  }
+
+  // Số dùng để NÂNG NGƯỠNG.
+  // Bật CPL (đơn hoặc kết hợp CPC) → nguồn DUY NHẤT là Inbox.
+  // Không xác định được → channel = "unknown" → bỏ qua lần nâng ngưỡng.
+  let raiseCount = count;
+  if (useCpl) {
+    if (inboxCount != null) {
+      raiseCount = inboxCount;
+      channel = CHANNEL_INBOX;
+    } else {
+      raiseCount = 0;
+      channel = CHANNEL_UNKNOWN;
+    }
+  }
+
+  return { count, label, raiseCount, channel };
 }
 
 /**
- * Đánh giá nhóm có vượt ngưỡng hay không.
- * Dùng chung cho cả "tắt" và "bật lại" để 2 chiều luôn khớp nhau.
+ * Đánh giá nhóm có vượt ngưỡng để TẮT hay không.
+ *
+ * ⚠️ Chỉ dùng cho bước TẮT. Bước BẬT LẠI dùng `canResume` (quan hệ "OR",
+ *    không xét CPM) — giống extension.
+ *
+ * Điều kiện tắt:
+ *   - Thường:        spend > maxSpend && price > maxPrice && cpm > maxCpm
+ *   - Kết hợp CPC:   spend > maxSpend && price > maxPrice && cpc > maxCpc && cpm > maxCpm
  */
 export function evaluateThresholds(metrics, limits, opts = {}) {
-  const { useCpl = false, useCpc = false, optimizationGoal = "" } = opts;
+  const {
+    useCpl = false,
+    useCpc = false,
+    useCpcCombo = false,
+    optimizationGoal = "",
+    inboxCount = null,
+  } = opts;
   const limitSpend = toNumber(limits.maxSpend);
   const limitPrice = toNumber(limits.maxPrice);
   const limitCpm = toNumber(limits.maxCpm);
+  const limitCpc = toNumber(limits.maxCpc);
 
-  const result = pickResult(metrics, useCpl, useCpc, optimizationGoal);
+  const result = pickResult(
+    metrics,
+    useCpl,
+    useCpc,
+    optimizationGoal,
+    inboxCount,
+    useCpcCombo
+  );
   const price = result.count > 0 ? Math.round(metrics.spend / result.count) : 0;
   const cpc =
     metrics.inlineLinkClicks > 0
@@ -392,17 +537,34 @@ export function evaluateThresholds(metrics, limits, opts = {}) {
       : 0;
 
   const priceBreached = result.count === 0 || price > limitPrice;
-  const cpcBreached = useCpc
-    ? metrics.inlineLinkClicks === 0 || cpc > limitPrice
-    : priceBreached;
+  // CPC là điều kiện RIÊNG (so với maxCpc), KHÔNG dùng chung maxPrice.
+  const cpcBreached = metrics.inlineLinkClicks === 0 || cpc > limitCpc;
 
-  const breached =
-    metrics.spend > limitSpend &&
-    (useCpc ? cpcBreached : priceBreached) &&
-    metrics.cpm > limitCpm;
+  const spendOk = metrics.spend > limitSpend;
+  const cpmOk = metrics.cpm > limitCpm;
 
-  return { result, price, cpc, breached, limitSpend, limitPrice, limitCpm };
+  const breached = useCpcCombo
+    ? spendOk && priceBreached && cpcBreached && cpmOk
+    : useCpc
+      ? spendOk && cpcBreached && cpmOk
+      : spendOk && priceBreached && cpmOk;
+
+  return {
+    result,
+    price,
+    cpc,
+    breached,
+    spendOk,
+    cpmOk,
+    priceBreached,
+    cpcBreached,
+    limitSpend,
+    limitPrice,
+    limitCpm,
+    limitCpc,
+  };
 }
+
 
 /* ------------------------------------------------------------------ *
  *  Lấy nhóm quảng cáo theo danh sách ID tài khoản (nhóm ĐANG PHÂN PHỐI)
@@ -517,7 +679,7 @@ export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
 
     const fields = isCampaign
       ? "id,name,status,effective_status,daily_budget,lifetime_budget,insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
-      : "id,name,status,effective_status,optimization_goal,daily_budget,lifetime_budget,start_time,stop_time,campaign{id,name},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}";
+      : "id,name,status,effective_status,optimization_goal,daily_budget,lifetime_budget,start_time,stop_time,campaign{id,name,effective_status,status},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}";
 
     // Thử lần lượt: token gốc → token thay thế (nếu token gốc đã chết).
     // Token EAAB (app1) chết khi user đổi mật khẩu FB; token OAuth EAAW
@@ -540,7 +702,14 @@ export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
       listUrl.searchParams.set(
         "filtering",
         JSON.stringify([
-          { field: "effective_status", operator: "IN", value: ["ACTIVE"] },
+          {
+            field: "effective_status",
+            operator: "IN",
+            // ⚠️ Phải khớp ACTIVE_STATES (ACTIVE / WITH_ISSUES / IN_PROCESS)
+            //    nếu không nhóm đang chạy nhưng có cảnh báo sẽ bị loại oan
+            //    → bỏ sót nhóm.
+            value: ACTIVE_STATES,
+          },
         ])
       );
       listUrl.searchParams.set("access_token", cand);
@@ -641,12 +810,25 @@ export async function fetchAdItems(ids, token, type = "adsets", options = {}) {
           stopTime: node.stop_time || null,
           campaignId: node.campaign?.id || "",
           campaignName: node.campaign?.name || "",
+          campaignStatus:
+            node.campaign?.effective_status || node.campaign?.status || "",
           accountId,
           accountName,
           metrics,
           delivering: metrics.spend > 0 || metrics.impressions > 0,
         };
-      });
+      })
+      // ⭐ Lọc theo trạng thái CHIẾN DỊCH: chỉ giữ nhóm thuộc chiến dịch
+      //    đang bật (ACTIVE / WITH_ISSUES / IN_PROCESS) → không thao tác nhóm
+      //    của chiến dịch đã dừng.
+      .filter(
+        (it) =>
+          isCampaign ||
+          isCampaignActive({
+            effective_status: it.campaignStatus,
+            status: it.campaignStatus,
+          })
+      );
 
     const entry = {
       accountId,
@@ -861,7 +1043,7 @@ export async function invalidateAccountSnapshot(ownerKey, accountId) {
  * Chuẩn hoá 1 node adsets từ Graph API về shape dùng chung.
  * (tương thích với shape đã lưu trong cache của fetchAdItems)
  */
-function toAdsetView(node) {
+export function toAdsetView(node) {
   if (!node) return null;
   const metrics = node.metrics || extractMetrics(node);
   return {
@@ -874,7 +1056,16 @@ function toAdsetView(node) {
     campaign: {
       id: node.campaign?.id || node.campaignId || "",
       name: node.campaign?.name || node.campaignName || "",
+      effective_status:
+        node.campaign?.effective_status ||
+        node.campaign?.effectiveStatus ||
+        node.campaign?.status ||
+        node.campaignStatus ||
+        "",
     },
+    // ⭐ Trạng thái chiến dịch (dùng để lọc: chỉ thao tác nhóm thuộc
+    //   chiến dịch đang bật).
+    isCampaignActive: isCampaignActive(node.campaign || {}),
     metrics,
     insights: {
       data: [
@@ -974,7 +1165,9 @@ async function fetchAdsetById(adsetId, token) {
   const url = new URL(`${GRAPH_BASE}/${adsetId}`);
   url.searchParams.set(
     "fields",
-    "name,status,effective_status,optimization_goal,campaign{id,name},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
+    // ⚠️ Phải lấy effective_status + status của CAMPAIGN → để biết nhóm có
+    //    thuộc chiến dịch đang bật hay không (không thao tác nhóm của CD đã dừng).
+    "name,status,effective_status,optimization_goal,campaign{id,name,effective_status,status},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
   );
   url.searchParams.set("access_token", token);
   const res = await fetch(url.toString(), {
@@ -1029,7 +1222,7 @@ async function fetchPausedAdsets(pausedList, tokenFor, { force = false } = {}) {
       const url = new URL(`${GRAPH_BASE}/act_${acc}/adsets`);
       url.searchParams.set(
         "fields",
-        "id,name,status,effective_status,optimization_goal,campaign{id,name},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
+        "id,name,status,effective_status,optimization_goal,campaign{id,name,effective_status,status},insights.date_preset(today){spend,impressions,reach,cpm,clicks,inline_link_clicks,actions}"
       );
       url.searchParams.set("limit", "500");
       url.searchParams.set("access_token", token);
@@ -1062,26 +1255,69 @@ function upsertAutoPaused(list, entry) {
 }
 
 /**
+ * Đọc 1 ngưỡng riêng của nhóm từ CampAdsetConfig (fallback ngưỡng chung).
+ * Dùng khi bật lại nhóm để so ngưỡng tiêu chung với ngưỡng đã nâng.
+ */
+async function sharedLimitOf(ownerKey, adsetId, field, fallback) {
+  try {
+    const cfg = await CampAdsetConfig.findOne({
+      ownerKey,
+      adsetId: String(adsetId),
+    })
+      .select(field)
+      .lean();
+    const v = toNumber(cfg?.[field]);
+    return v > 0 ? v : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
  * Quét các nhóm đã bị tắt tự động.
  *
- * Facebook cập nhật chỉ số chậm hơn bình thường nên nhiều khi nhóm bị tắt
- * sớm khi chưa thực sự vượt ngưỡng. Lần quét sau, nếu chỉ số đã cập nhật
- * và nhóm KHÔNG còn vượt ngưỡng -> bật lại nhóm.
+ * ⭐ ĐIỀU KIỆN BẬT LẠI (giống extension):
+ *   - KHÔNG xét CPM (CPM tụt chỉ vì ngừng chi tiêu).
+ *   - Quan hệ "OR": priceOk || spendOk
+ *       priceOk = đã có KQ MỚI và giá/KQ mới <= ngưỡng giá
+ *       spendOk = tổng chi tiêu <= ngưỡng tiêu (đã nâng theo KQ mới)
+ *   - Chế độ "Kết hợp CPC" → phải đạt CẢ cpcOk && priceOk && spendOk.
+ *
+ * @param {object} settings
+ * @param {object} opts { force, readOnly }
  */
-export async function autoResumeEmployee(settings, { force = false } = {}) {
+export async function autoResumeEmployee(
+  settings,
+  { force = false, readOnly = false } = {}
+) {
   const actions = [];
   // Đọc danh sách MỚI NHẤT từ DB vì autoPauseEmployee có thể vừa thêm
   // nhóm mới bị tắt trong cùng lượt quét.
   await connectDB();
   const doc = await CampSettings.findOne({ ownerKey: settings.ownerKey })
-    .select("autoPaused prevResults")
+    .select("autoPaused prevInbox prevMessages prevClick")
     .lean();
-  const paused = Array.isArray(doc?.autoPaused)
-    ? doc.autoPaused.map((p) => ({ ...p }))
-    : [];
+  const today = todayKey();
+  // ⭐ Sang ngày mới → nhóm đã tắt tự động của HÔM QUA không được bật lại
+  //   (chỉ số ngày mới đã reset về 0 → "spendOk" luôn true → bật nhầm).
+  const { kept, removed } = purgeStaleAutoPaused(doc?.autoPaused, today);
+  if (removed > 0) {
+    await CampSettings.updateOne(
+      { ownerKey: settings.ownerKey },
+      { $set: { autoPaused: kept } }
+    );
+  }
+  const paused = kept.map((p) => ({ ...p }));
   if (!paused.length) return { actions, autoPaused: paused };
-  // Số KQ lần quét trước (dùng để nâng ngưỡng khi bật lại).
-  const prevResults = doc?.prevResults || settings.prevResults || {};
+
+  const useCpl = !!settings.useCpl;
+  const useCpc = !!settings.useCpc;
+  const useCpcCombo = !!settings.useCpcCombo;
+  const globalMaxSpend = toNumber(settings.maxSpend) || DEFAULTS.maxSpend;
+  const globalMaxPrice = toNumber(settings.maxPrice) || DEFAULTS.maxPrice;
+  const globalMaxCpm = toNumber(settings.maxCpm) || DEFAULTS.maxCpm;
+  const globalMaxCpc =
+    toNumber(settings.maxCpc) > 0 ? toNumber(settings.maxCpc) : DEFAULTS.maxCpc;
 
   let tokenMap = new Map();
   try {
@@ -1095,8 +1331,15 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
   };
   if (!settings.token && tokenMap.size === 0) return { actions, autoPaused: paused };
 
-  const useCpl = settings.useCpl;
-  const useCpc = settings.useCpc;
+  // ⭐ Index tag Inbox (chỉ khi cần đo CPL) — nạp 1 lần cho cả vòng quét.
+  let inboxIndex = null;
+  if (useCpl || useCpcCombo) {
+    try {
+      inboxIndex = await getInboxTagIndex(settings.ownerKey);
+    } catch {
+      inboxIndex = null;
+    }
+  }
 
   // Lấy chỉ số mới nhất của các nhóm đã tắt (batch 1 request / tài khoản).
   const accounts = [
@@ -1159,61 +1402,102 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
       continue;
     }
 
+    // ⭐ Không thao tác nhóm thuộc chiến dịch đã dừng.
+    if (adset.isCampaignActive === false) {
+      remaining.push(p);
+      continue;
+    }
+
     const metrics = extractMetrics(adset);
     const limits = {
       maxSpend:
-        toNumber(p.maxSpend) > 0 ? toNumber(p.maxSpend) : settings.maxSpend,
+        toNumber(p.maxSpend) > 0 ? toNumber(p.maxSpend) : globalMaxSpend,
       maxPrice:
-        toNumber(p.maxPrice) > 0 ? toNumber(p.maxPrice) : settings.maxPrice,
-      maxCpm: toNumber(p.maxCpm) > 0 ? toNumber(p.maxCpm) : settings.maxCpm,
+        toNumber(p.maxPrice) > 0 ? toNumber(p.maxPrice) : globalMaxPrice,
+      maxCpm: toNumber(p.maxCpm) > 0 ? toNumber(p.maxCpm) : globalMaxCpm,
+      maxCpc:
+        toNumber(p.maxCpc) > 0 ? toNumber(p.maxCpc) : globalMaxCpc,
     };
 
-    /* ---- Tự nâng ngưỡng tiêu giống lúc nhóm còn chạy ----
-     * maxSpend mới = maxSpend cũ + maxPrice × (số KQ mới − số KQ lúc vừa tắt)
-     *
-     * Mốc so sánh là số KQ tại thời điểm nhóm bị tắt (lưu trong `p.result`),
-     * nên nhóm bật lại được nâng ngưỡng đúng như lúc nó còn đang chạy.
-     */
-    let currentMaxSpend = limits.maxSpend;
-    let raiseDiff = 0;
-    // Số KQ hiện tại (tính trước để so sánh với mốc lúc tắt).
-    const currentResult = pickResult(
+    // ⭐ Số KQ theo ĐÚNG kênh số đang dùng.
+    const inboxCount =
+      useCpl || useCpcCombo
+        ? countInboxConversationsByTag(adset.name, inboxIndex)
+        : null;
+    const result = pickResult(
       metrics,
       useCpl,
       useCpc,
-      adset.optimization_goal
+      adset.optimization_goal,
+      inboxCount,
+      useCpcCombo
     );
+    const channel = result.channel || CHANNEL_MESSAGES;
+    const unknownChannel = channel === CHANNEL_UNKNOWN;
+
+    const currentCount =
+      channel === CHANNEL_INBOX ? result.raiseCount : result.count;
+    // Mốc KQ lúc nhóm bị tắt (lưu theo cùng kênh).
     const baseline =
-      p.result !== undefined && p.result !== null
-        ? Number(p.result)
-        : prevResults[adsetId] !== undefined &&
-            prevResults[adsetId] !== null
-          ? Number(prevResults[adsetId])
-          : null;
-    if (baseline !== null && currentResult.count > baseline) {
-      raiseDiff = currentResult.count - baseline;
+      channel === CHANNEL_INBOX
+        ? toNumber(p.raiseResult ?? p.result)
+        : toNumber(p.result);
+    const newResults = unknownChannel
+      ? 0
+      : Math.max(0, currentCount - baseline);
+    const newPrice =
+      !unknownChannel && currentCount > 0
+        ? Math.round(metrics.spend / currentCount)
+        : Infinity;
+
+    /* ---- Tự nâng ngưỡng tiêu giống lúc nhóm còn chạy ----
+     * maxSpend mới = maxSpend cũ + maxPrice × (số KQ mới − số KQ lúc vừa tắt)
+     */
+    let currentMaxSpend = limits.maxSpend;
+    let raiseDiff = 0;
+    if (newResults > 0) {
+      raiseDiff = newResults;
       currentMaxSpend = limits.maxSpend + limits.maxPrice * raiseDiff;
     }
-
-    const { result, price, cpc, breached } = evaluateThresholds(
-      metrics,
-      { ...limits, maxSpend: currentMaxSpend },
-      {
-        useCpl,
-        useCpc,
-        optimizationGoal: adset.optimization_goal || "",
-      }
+    // Ngưỡng chung mới có thể cao hơn → lấy max (giống extension).
+    const sharedMaxSpend = await sharedLimitOf(
+      settings.ownerKey,
+      adsetId,
+      "maxSpend",
+      globalMaxSpend
     );
+    currentMaxSpend = Math.max(currentMaxSpend, sharedMaxSpend || 0);
 
-    // Vẫn còn vượt ngưỡng -> giữ nguyên trạng thái tắt.
-    if (breached) {
+    const cpc =
+      metrics.inlineLinkClicks > 0
+        ? Math.round(metrics.spend / metrics.inlineLinkClicks)
+        : 0;
+
+    // ⭐ ĐIỀU KIỆN BẬT LẠI — quan hệ "OR", KHÔNG xét CPM.
+    const resumeOk = canResume({
+      newResults,
+      newPrice,
+      spend: metrics.spend,
+      cpc,
+      limits: { ...limits, maxSpend: currentMaxSpend },
+      useCpcCombo,
+    });
+
+    if (!resumeOk) {
+      // Vẫn còn vượt ngưỡng -> giữ nguyên trạng thái tắt.
       remaining.push({
         ...p,
         lastSpend: metrics.spend,
-        lastPrice: price,
+        lastPrice: result.count > 0 ? Math.round(metrics.spend / result.count) : 0,
         lastCpm: metrics.cpm,
         lastCheckedAt: new Date().toISOString(),
       });
+      continue;
+    }
+
+    if (readOnly) {
+      // Chế độ chỉ đọc -> KHÔNG đụng trạng thái Facebook.
+      remaining.push(p);
       continue;
     }
 
@@ -1238,11 +1522,12 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
         continue;
       }
 
-      const label = useCpc ? "CPC" : useCpl ? "CPL" : "CPR";
+      const label = result.label;
+      const price = result.count > 0 ? Math.round(metrics.spend / result.count) : 0;
       const priceDisplay = useCpc ? `${fmtVnd(cpc)}đ` : `${fmtVnd(price)}đ`;
       const raiseLine =
         raiseDiff > 0
-          ? ` — nâng ngưỡng tiêu ${fmtVnd(limits.maxSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${raiseDiff} KQ, ${result.label})`
+          ? ` — nâng ngưỡng tiêu ${fmtVnd(limits.maxSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${raiseDiff} KQ, ${label})`
           : "";
       actions.push({
         employeeName: settings.employeeName,
@@ -1254,8 +1539,8 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
         price,
         cpm: metrics.cpm,
         result: result.count,
-        resultLabel: result.label,
-        message: `ĐÃ BẬT LẠI nhóm "${adset.name || p.name}" — chỉ số đã cập nhật và không còn vượt ngưỡng (${label}: ${priceDisplay}, CPM: ${fmtVnd(metrics.cpm)}đ)${raiseLine}`,
+        resultLabel: label,
+        message: `ĐÃ BẬT LẠI nhóm "${adset.name || p.name}" — đã có KQ mới trong ngưỡng cho phép (${label}: ${priceDisplay}, CPM: ${fmtVnd(metrics.cpm)}đ)${raiseLine}`,
       });
       await CampLog.create({
         ownerKey: settings.ownerKey,
@@ -1272,6 +1557,7 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
           cpm: metrics.cpm,
           raised: raiseDiff,
           maxSpend: currentMaxSpend,
+          channel,
         },
       });
       await CampDailyStat.updateOne(
@@ -1290,25 +1576,10 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
             adsetName: adset.name || p.name,
             campaignName: adset.campaign?.name || "",
             accountId: p.accountId || "",
-            message: `Nâng ngưỡng tiêu ${fmtVnd(limits.maxSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${raiseDiff} KQ, ${result.label})`,
+            message: `Nâng ngưỡng tiêu ${fmtVnd(limits.maxSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${raiseDiff} KQ, ${label})`,
           });
         } catch (e) {
           console.error("Lỗi ghi log nâng ngưỡng khi bật lại:", e);
-        }
-      }
-
-      // Nếu lúc tắt cả chiến dịch cũng bị tắt -> bật lại chiến dịch.
-      if (p.campaignPaused && adset.campaign?.id) {
-        try {
-          await setCampaignStatus(
-            adset.campaign.id,
-            tokenFor(p.accountId),
-            "ACTIVE",
-            p.accountId,
-            { ownerKey: settings.ownerKey }
-          );
-        } catch {
-          /* bỏ qua lỗi bật lại chiến dịch */
         }
       }
 
@@ -1331,6 +1602,7 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
                     maxSpend: currentMaxSpend,
                     maxPrice: limits.maxPrice,
                     maxCpm: limits.maxCpm,
+                    maxCpc: limits.maxCpc,
                   }
                 : m,
             )
@@ -1346,20 +1618,40 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
                 maxSpend: currentMaxSpend,
                 maxPrice: limits.maxPrice,
                 maxCpm: limits.maxCpm,
+                maxCpc: limits.maxCpc,
               },
             ];
         await CampSettings.updateOne(
           { ownerKey: settings.ownerKey },
-          {
-            $set: {
-              monitored: nextMonitored,
-              // Số KQ mới nhất -> lần quét sau nâng tiếp từ đây.
-              prevResults: { ...prevResults, [adsetId]: result.count },
-            },
-          }
+          { $set: { monitored: nextMonitored } }
         );
       } catch (e) {
         console.error("Lỗi đưa nhóm đã bật lại vào danh sách giám sát:", e);
+      }
+
+      // ⭐ Đồng bộ mốc đếm KQ vào map của ĐÚNG kênh số đang dùng
+      //    → lần sau không nâng ngưỡng 2 lần cho KQ này.
+      if (!unknownChannel) {
+        try {
+          await setPrevForAdset(settings.ownerKey, channel, adsetId, currentCount);
+        } catch (e) {
+          console.error("Lỗi ghi mốc đếm KQ sau khi bật lại:", e);
+        }
+      }
+
+      // Nếu lúc tắt cả chiến dịch cũng bị tắt -> bật lại chiến dịch.
+      if (p.campaignPaused && adset.campaign?.id) {
+        try {
+          await setCampaignStatus(
+            adset.campaign.id,
+            tokenFor(p.accountId),
+            "ACTIVE",
+            p.accountId,
+            { ownerKey: settings.ownerKey }
+          );
+        } catch {
+          /* bỏ qua lỗi bật lại chiến dịch */
+        }
       }
 
       try {
@@ -1368,7 +1660,7 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
           settings,
           `♻️ <b>TỰ ĐỘNG BẬT LẠI NHÓM</b> ♻️\n- TK: ${tk}\n- Nhóm: ${adset.name || p.name}\n- Đã tiêu: ${fmtVnd(metrics.spend)} đ\n- ${label}: ${priceDisplay} (Ngưỡng: ${fmtVnd(limits.maxPrice)} đ)\n- CPM: ${fmtVnd(metrics.cpm)} đ\n- Ngưỡng tiêu: ${fmtVnd(limits.maxSpend)} đ → <b>${fmtVnd(currentMaxSpend)} đ</b>${
             raiseDiff > 0 ? ` (+${raiseDiff} KQ)` : ""
-          }\n- Lý do: Chỉ số Facebook đã cập nhật, nhóm không còn vượt ngưỡng`
+          }\n- Lý do: Đã có kết quả mới trong ngưỡng cho phép`
         );
       } catch {
         /* bỏ qua lỗi Telegram */
@@ -1393,10 +1685,20 @@ export async function autoResumeEmployee(settings, { force = false } = {}) {
   return { actions, autoPaused: remaining };
 }
 
-/* ------------------------------------------------------------------ *
- *  Tự động tắt + nâng ngưỡng cho 1 nhân viên
- * ------------------------------------------------------------------ */
-export async function autoPauseEmployee(settings) {
+/**
+ * Tự động tắt + nâng ngưỡng cho 1 nhân viên.
+ *
+ * ⭐ NÂNG NGƯỠNG (giống extension):
+ *   - Dùng mốc so sánh TÁCH THEO KÊNH SỐ (inbox / messages / click).
+ *   - maxSpend mới = maxSpend cũ + maxPrice × (số KQ tăng thêm theo kênh).
+ *   - Kênh "unknown" (chế độ CPL mà chưa xác định được số hội thoại Inbox)
+ *     → BỎ QUA lần nâng, KHÔNG ghi mốc (chờ lần sau).
+ *   - Khoá chống nâng 2 lần (dùng chung cron + tab trình duyệt).
+ *
+ * @param {object} settings
+ * @param {object} opts { readOnly }
+ */
+export async function autoPauseEmployee(settings, { readOnly = false } = {}) {
   const actions = [];
   const monitored = settings.monitored || [];
   let tokenMap = new Map();
@@ -1415,29 +1717,66 @@ export async function autoPauseEmployee(settings) {
     return { actions, monitored };
   }
 
-  const useCpl = settings.useCpl;
-  const useCpc = settings.useCpc;
+  const useCpl = !!settings.useCpl;
+  const useCpc = !!settings.useCpc;
+  const useCpcCombo = !!settings.useCpcCombo;
   const pauseCampaignToo = settings.pauseCampaignToo;
+  const globalMaxSpend = toNumber(settings.maxSpend) || DEFAULTS.maxSpend;
+  const globalMaxPrice = toNumber(settings.maxPrice) || DEFAULTS.maxPrice;
+  const globalMaxCpm = toNumber(settings.maxCpm) || DEFAULTS.maxCpm;
+  const globalMaxCpc =
+    toNumber(settings.maxCpc) > 0 ? toNumber(settings.maxCpc) : DEFAULTS.maxCpc;
 
   const stillMonitored = [];
-  const nextResults = {};
   const live = new Map();
   // Nhóm đã bị tắt tự động -> giữ lại để quét bật lại khi FB cập nhật chỉ số.
-  // Đọc từ DB để không mất các nhóm đã lưu từ lượt quét trước.
   let autoPaused = [];
-  let basePrevResults = settings.prevResults || {};
+  let basePrev = { inbox: {}, messages: {}, click: {} };
   try {
     await connectDB();
     const doc = await CampSettings.findOne({ ownerKey: settings.ownerKey })
-      .select("autoPaused prevResults")
+      .select("autoPaused prevInbox prevMessages prevClick prevResults")
       .lean();
     autoPaused = Array.isArray(doc?.autoPaused)
       ? doc.autoPaused.map((p) => ({ ...p }))
       : [];
-    // Đọc số KQ lần trước từ DB để không ghi đè bản cập nhật mới nhất.
-    if (doc?.prevResults) basePrevResults = doc.prevResults;
+    basePrev = {
+      inbox: doc?.prevInbox || {},
+      messages: doc?.prevMessages || {},
+      click: doc?.prevClick || {},
+    };
   } catch {
     autoPaused = [];
+  }
+
+  // ⭐ Migrate mốc legacy (1 map chung) sang map của kênh — CHỈ 1 LẦN.
+  //    (không migrate sang kênh "inbox" vì mốc legacy là số "Tin nhắn")
+  try {
+    if (useCpl) await migrateLegacyPrevMap(settings.ownerKey, CHANNEL_INBOX);
+    else if (useCpc) await migrateLegacyPrevMap(settings.ownerKey, CHANNEL_CLICK);
+    else await migrateLegacyPrevMap(settings.ownerKey, CHANNEL_MESSAGES);
+
+    // Đọc lại map sau khi migrate (mốc vừa được copy sang kênh).
+    const after = await CampSettings.findOne({ ownerKey: settings.ownerKey })
+      .select("prevInbox prevMessages prevClick")
+      .lean();
+    basePrev = {
+      inbox: after?.prevInbox || {},
+      messages: after?.prevMessages || {},
+      click: after?.prevClick || {},
+    };
+  } catch {
+    /* bỏ qua */
+  }
+
+  // ⭐ Index tag Inbox (chỉ khi cần đo CPL) — nạp 1 lần cho cả vòng quét.
+  let inboxIndex = null;
+  if (useCpl || useCpcCombo) {
+    try {
+      inboxIndex = await getInboxTagIndex(settings.ownerKey);
+    } catch {
+      inboxIndex = null;
+    }
   }
 
   // Tải sẵn chỉ số của TẤT CẢ nhóm đang giám sát (1 request / tài khoản)
@@ -1453,13 +1792,22 @@ export async function autoPauseEmployee(settings) {
     bulkAdsets = new Map();
   }
 
+  // Mốc so sánh sẽ cập nhật dần (ghi theo kênh khi xử lý xong từng nhóm).
+  const nextPrev = {
+    inbox: { ...basePrev.inbox },
+    messages: { ...basePrev.messages },
+    click: { ...basePrev.click },
+  };
+
   for (const m of monitored) {
     const adsetId = String(m.adsetId || "");
     if (!adsetId) continue;
 
-    const limitSpend = toNumber(m.maxSpend) > 0 ? toNumber(m.maxSpend) : settings.maxSpend;
-    const limitPrice = toNumber(m.maxPrice) > 0 ? toNumber(m.maxPrice) : settings.maxPrice;
-    const limitCpm = toNumber(m.maxCpm) > 0 ? toNumber(m.maxCpm) : settings.maxCpm;
+    const limitSpend = toNumber(m.maxSpend) > 0 ? toNumber(m.maxSpend) : globalMaxSpend;
+    const limitPrice = toNumber(m.maxPrice) > 0 ? toNumber(m.maxPrice) : globalMaxPrice;
+    const limitCpm = toNumber(m.maxCpm) > 0 ? toNumber(m.maxCpm) : globalMaxCpm;
+    const limitCpc =
+      toNumber(m.maxCpc) > 0 ? toNumber(m.maxCpc) : globalMaxCpc;
 
     let adset;
     try {
@@ -1486,71 +1834,160 @@ export async function autoPauseEmployee(settings) {
       continue;
     }
 
+    // ⭐ Không thao tác nhóm thuộc chiến dịch đã dừng.
+    if (adset.isCampaignActive === false) {
+      stillMonitored.push(m);
+      continue;
+    }
+
     const metrics = extractMetrics(adset);
-    const result = pickResult(metrics, useCpl, useCpc, adset.optimization_goal);
+
+    // ⭐ Số hội thoại Inbox thật theo tag [N1] (null = chưa xác định được).
+    const inboxCount =
+      useCpl || useCpcCombo
+        ? countInboxConversationsByTag(adset.name, inboxIndex)
+        : null;
+
+    const result = pickResult(
+      metrics,
+      useCpl,
+      useCpc,
+      adset.optimization_goal,
+      inboxCount,
+      useCpcCombo
+    );
     const price = result.count > 0 ? Math.round(metrics.spend / result.count) : 0;
     const cpc =
       metrics.inlineLinkClicks > 0
         ? Math.round(metrics.spend / metrics.inlineLinkClicks)
         : 0;
 
-    /* ---- Tự nâng ngưỡng tiêu: maxSpend mới = maxSpend cũ + maxPrice × số KQ tăng ---- */
-    const prev = basePrevResults?.[adsetId];
-    let currentMaxSpend = limitSpend;
-    nextResults[adsetId] = result.count;
+    const channel = result.channel || CHANNEL_MESSAGES;
+    const unknownChannel = channel === CHANNEL_UNKNOWN;
+    // Số KQ dùng để so sánh mốc (theo kênh).
+    const effectiveCount = unknownChannel ? 0 : result.raiseCount;
+    const prevMap = nextPrev[channel] || nextPrev.messages;
+    const hasPrev = prevMap[adsetId] !== undefined;
+    const prev = hasPrev ? toNumber(prevMap[adsetId]) : 0;
 
-    if (prev !== undefined && result.count > prev) {
-      const diff = result.count - prev;
-      currentMaxSpend = limitSpend + limitPrice * diff;
+    /* ---- Tự nâng ngưỡng tiêu: maxSpend mới = maxSpend cũ + maxPrice × số KQ tăng ---- */
+    let currentMaxSpend = limitSpend;
+
+    if (unknownChannel) {
+      // ⭐ KHÔNG xác định được KQ → BỎ QUA lần nâng, KHÔNG ghi mốc.
       actions.push({
         employeeName: settings.employeeName,
         adsetId,
         name: adset.name || m.name,
         campaignName: adset.campaign?.name,
-        type: "raise",
-        message: `Nâng ngưỡng tiêu ${fmtVnd(limitSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${diff} KQ, ${result.label})`,
+        type: "skip",
+        message:
+          `Bỏ qua nâng ngưỡng "${adset.name || m.name}" — chế độ CPL nhưng chưa xác định được số hội thoại Inbox (thiếu tag [N1] hoặc cache inbox chưa sẵn sàng).`,
       });
-      await CampLog.create({
-        ownerKey: settings.ownerKey,
-        employeeName: settings.employeeName,
-        type: "raise_threshold",
-        adsetId,
-        adsetName: adset.name || m.name,
-        campaignName: adset.campaign?.name || "",
-        accountId: m.accountId || "",
-        message: actions[actions.length - 1].message,
-      });
+    } else if (!readOnly && effectiveCount > prev) {
+      const diff = effectiveCount - prev;
+      // ☐ Khoá chống nâng 2 lần (cron + tab trình duyệt).
+      const gotLock = await acquireRaiseLock(settings.ownerKey, channel, adsetId);
+      if (!gotLock) {
+        // Người khác đang nâng cho nhóm này → BỎ QUA (không ghi mốc).
+        actions.push({
+          employeeName: settings.employeeName,
+          adsetId,
+          name: adset.name || m.name,
+          type: "skip",
+          message: `Bỏ qua nâng ngưỡng "${adset.name || m.name}" — có tiến trình khác đang nâng ngưỡng cho nhóm này.`,
+        });
+      } else {
+        currentMaxSpend = limitSpend + limitPrice * diff;
+        actions.push({
+          employeeName: settings.employeeName,
+          adsetId,
+          name: adset.name || m.name,
+          campaignName: adset.campaign?.name,
+          type: "raise",
+          message: `Nâng ngưỡng tiêu ${fmtVnd(limitSpend)}đ → ${fmtVnd(currentMaxSpend)}đ (+${diff} KQ, ${result.label})`,
+        });
+        await CampLog.create({
+          ownerKey: settings.ownerKey,
+          employeeName: settings.employeeName,
+          type: "raise_threshold",
+          adsetId,
+          adsetName: adset.name || m.name,
+          campaignName: adset.campaign?.name || "",
+          accountId: m.accountId || "",
+          message: actions[actions.length - 1].message,
+          meta: { diff, channel, oldMaxSpend: limitSpend, newMaxSpend: currentMaxSpend },
+        });
 
-      // Gửi cảnh báo Telegram cho nhân viên (nếu có cấu hình)
-      try {
-        const tk = await accountLabel(tokenFor(m.accountId), m.accountId);
-        await notifyTelegram(
-          settings,
-          `🚀 <b>NÂNG NGƯỠNG TỰ ĐỘNG (${result.label})</b> 🚀\n- TK: ${tk}\n- Nhóm: ${adset.name || m.name}\n- Số KQ mới: ${result.count} (+${diff})\n- Ngưỡng tiêu cũ: ${fmtVnd(limitSpend)}đ\n- Ngưỡng tiêu MỚI: <b>${fmtVnd(currentMaxSpend)}đ</b>`
-        );
-      } catch {
-        /* bỏ qua lỗi Telegram */
+        // Lưu ngưỡng riêng của nhóm (đã nâng) vào DB.
+        try {
+          await setAdsetConfig(settings.ownerKey, adsetId, {
+            adsetName: adset.name || m.name || "",
+            accountId: m.accountId || "",
+            maxSpend: currentMaxSpend,
+            maxPrice: limitPrice,
+            maxCpm: limitCpm,
+            maxCpc: limitCpc,
+          });
+        } catch {
+          /* bỏ qua */
+        }
+
+        // Gửi cảnh báo Telegram cho nhân viên (nếu có cấu hình)
+        try {
+          const tk = await accountLabel(tokenFor(m.accountId), m.accountId);
+          await notifyTelegram(
+            settings,
+            `🚀 <b>NÂNG NGƯỠNG TỰ ĐỘNG (${result.label})</b> 🚀\n- TK: ${tk}\n- Nhóm: ${adset.name || m.name}\n- Số KQ mới: ${effectiveCount} (+${diff})\n- Ngưỡng tiêu cũ: ${fmtVnd(limitSpend)}đ\n- Ngưỡng tiêu MỚI: <b>${fmtVnd(currentMaxSpend)}đ</b>`
+          );
+        } catch {
+          /* bỏ qua lỗi Telegram */
+        }
       }
     }
 
-    /* ---- Điều kiện tắt: tiêu > X VÀ giá > Y VÀ CPM > Z ---- */
-    const priceBreached = result.count === 0 || price > limitPrice;
-    const cpcBreached = useCpc
-      ? metrics.inlineLinkClicks === 0 || cpc > limitPrice
-      : priceBreached;
+    // Ghi mốc so sánh (sau khi đã nâng xong) vào map của ĐÚNG kênh.
+    if (!unknownChannel && !readOnly) {
+      nextPrev[channel] = { ...nextPrev[channel], [adsetId]: effectiveCount };
+      // ⭐ Nhả khoá chống nâng 2 lần (đã ghi mốc xong → lần sau thấy mốc
+      //   = cur → không nâng lại).
+      try {
+        await releaseRaiseLock(settings.ownerKey, channel, adsetId);
+      } catch {
+        /* bỏ qua */
+      }
+    } else if (readOnly && !unknownChannel && !hasPrev) {
+      // ⭐ Chế độ chỉ đọc + nhóm CHƯA có mốc → ghi "mốc nền" = 0
+      //   (để lần quét thật sau coi mốc cũ = 0 và nâng theo toàn bộ KQ).
+      nextPrev[channel] = { ...nextPrev[channel], [adsetId]: 0 };
+    }
 
-    if (
-      metrics.spend > currentMaxSpend &&
-      (useCpc ? cpcBreached : priceBreached) &&
-      metrics.cpm > limitCpm
-    ) {
-      const reason = useCpc
-        ? metrics.inlineLinkClicks === 0
-          ? "Không có click link"
-          : `CPC ${fmtVnd(cpc)}đ > ${fmtVnd(limitPrice)}đ`
-        : result.count === 0
-          ? "Không có kết quả (hội thoại/click)"
-          : `Giá ${fmtVnd(price)}đ > ${fmtVnd(limitPrice)}đ`;
+    /* ---- Điều kiện TẮT ----
+     * Thường:       spend > maxSpend && price > maxPrice && cpm > maxCpm
+     * Kết hợp CPC:  spend > maxSpend && price > maxPrice && cpc > maxCpc && cpm > maxCpm
+     */
+    const evalRes = evaluateThresholds(
+      metrics,
+      { maxSpend: currentMaxSpend, maxPrice: limitPrice, maxCpm: limitCpm, maxCpc: limitCpc },
+      {
+        useCpl,
+        useCpc,
+        useCpcCombo,
+        optimizationGoal: adset.optimization_goal || "",
+        inboxCount,
+      }
+    );
+
+    if (!readOnly && evalRes.breached) {
+      const reason = useCpcCombo
+        ? `Giá ${fmtVnd(price)}đ > ${fmtVnd(limitPrice)}đ · CPC ${fmtVnd(cpc)}đ > ${fmtVnd(limitCpc)}đ · CPM ${fmtVnd(metrics.cpm)}đ > ${fmtVnd(limitCpm)}đ`
+        : useCpc
+          ? metrics.inlineLinkClicks === 0
+            ? "Không có click link"
+            : `CPC ${fmtVnd(cpc)}đ > ${fmtVnd(limitCpc)}đ`
+          : result.count === 0
+            ? "Không có kết quả (hội thoại/click)"
+            : `Giá ${fmtVnd(price)}đ > ${fmtVnd(limitPrice)}đ`;
 
       try {
         const pauseRes = await setAdsetStatus(
@@ -1601,7 +2038,7 @@ export async function autoPauseEmployee(settings) {
             campaignName: adset.campaign?.name || "",
             accountId: m.accountId || "",
             message: actions[actions.length - 1].message,
-            meta: { spend: metrics.spend, price, cpm: metrics.cpm, reason },
+            meta: { spend: metrics.spend, price, cpm: metrics.cpm, reason, channel },
           });
           await CampDailyStat.updateOne(
             { ownerKey: settings.ownerKey, date: todayKey(), adsetId },
@@ -1622,22 +2059,35 @@ export async function autoPauseEmployee(settings) {
             maxSpend: currentMaxSpend,
             maxPrice: limitPrice,
             maxCpm: limitCpm,
+            maxCpc: limitCpc,
             reason,
             pausedAt: new Date().toISOString(),
+            dayStamp: todayKey(),
             spend: metrics.spend,
             price,
             cpm: metrics.cpm,
             result: result.count,
+            // Số KQ theo kênh Inbox (để nâng ngưỡng đúng kênh khi bật lại).
+            raiseResult: unknownChannel ? 0 : result.raiseCount,
             resultLabel: result.label,
+            channel,
             campaignPaused,
           });
 
+          // Giới hạn độ dài danh sách "đã tắt tự động".
+          if (autoPaused.length > MAX_AUTO_PAUSED)
+            autoPaused = autoPaused.slice(0, MAX_AUTO_PAUSED);
+
           // Gửi cảnh báo Telegram cho nhân viên (nếu có cấu hình)
           try {
-            const priceLabel = useCpc ? "CPC" : useCpl ? "CPL" : "CPR";
-            const priceDisplay = useCpc
-              ? `${fmtVnd(cpc)}đ`
-              : `${fmtVnd(price)}đ`;
+            const priceLabel = useCpcCombo
+              ? "Kết hợp CPC"
+              : useCpc
+                ? "CPC"
+                : useCpl
+                  ? "CPL"
+                  : "CPR";
+            const priceDisplay = useCpc ? `${fmtVnd(cpc)}đ` : `${fmtVnd(price)}đ`;
             const tk = await accountLabel(tokenFor(m.accountId), m.accountId);
             const campLine = campaignPaused
               ? `\n- Đã tắt luôn chiến dịch: ${adset.campaign?.name || adset.campaign?.id}`
@@ -1684,17 +2134,22 @@ export async function autoPauseEmployee(settings) {
       maxSpend: currentMaxSpend,
       maxPrice: limitPrice,
       maxCpm: limitCpm,
+      maxCpc: limitCpc,
     });
   }
 
-  // Lưu lại ngưỡng đã nâng + số KQ mới nhất + danh sách nhóm đã tắt tự động
+  // Lưu lại ngưỡng đã nâng + mốc so sánh theo kênh + danh sách nhóm đã tắt tự động
+  // ⚠️ Giữ lại mốc cũ của các nhóm không còn trong danh sách giám sát (để
+  //   khi user bật lại giám sát, không bị coi là "KQ mới" và nâng ngưỡng oan).
   await CampSettings.updateOne(
     { ownerKey: settings.ownerKey },
     {
       $set: {
         monitored: stillMonitored,
         autoPaused,
-        prevResults: { ...basePrevResults, ...nextResults },
+        prevInbox: nextPrev.inbox,
+        prevMessages: nextPrev.messages,
+        prevClick: nextPrev.click,
       },
     }
   );
@@ -1740,8 +2195,12 @@ async function claimPause(ownerKey, force) {
 /**
  * Một lượt quét: đọc nhóm (dùng chung snapshot) rồi mới xét tắt.
  * `force` dành cho nút bấm tay, bỏ qua khoảng cách 50 giây.
+ * `readOnly` = chỉ đọc chỉ số (KHÔNG nâng ngưỡng, KHÔNG tắt/bật nhóm).
  */
-export async function scanEmployee(settings, { force = false, accountIds = [] } = {}) {
+export async function scanEmployee(
+  settings,
+  { force = false, accountIds = [], readOnly = false } = {}
+) {
   const wanted = [
     ...new Set(
       (accountIds.length
@@ -1765,6 +2224,77 @@ export async function scanEmployee(settings, { force = false, accountIds = [] } 
       fallbackToken: bucket.fallbackToken || settings.token || "",
     });
     data.push(...part);
+  }
+
+  /* ================================================================== *
+   *  ⭐ SANG NGÀY MỚI (giống extension)
+   *  - reset mốc so sánh (mốc cũ = 0)
+   *  - đưa ngưỡng riêng từng nhóm về ngưỡng chung
+   *  - xoá khoá chống nâng 2 lần
+   *  - xoá danh sách "đã tắt tự động" của HÔM QUA (KHÔNG bật lại)
+   * ================================================================== */
+  let rollover = { dayChanged: false, resetConfigs: 0 };
+  try {
+    rollover = await rolloverDayIfNeeded(settings.ownerKey, {
+      maxSpend: settings.maxSpend,
+      maxPrice: settings.maxPrice,
+      maxCpm: settings.maxCpm,
+      maxCpc: settings.maxCpc,
+    });
+
+    if (rollover.dayChanged) {
+      // Xoá danh sách "đã tắt tự động" của hôm trước — KHÔNG bật lại
+      // (chỉ số ngày mới đã reset về 0 → bật lại sẽ bật nhầm nhóm vốn đã
+      // vượt ngưỡng hôm qua).
+      const today = todayKey();
+      const cur = await CampSettings.findOne({ ownerKey: settings.ownerKey })
+        .select("autoPaused")
+        .lean();
+      const { kept, removed } = purgeStaleAutoPaused(cur?.autoPaused, today);
+      if (removed > 0) {
+        await CampSettings.updateOne(
+          { ownerKey: settings.ownerKey },
+          { $set: { autoPaused: kept } }
+        );
+      }
+      await CampLog.create({
+        ownerKey: settings.ownerKey,
+        employeeName: settings.employeeName,
+        type: "info",
+        adsetName: "",
+        message:
+          `Sang ngày mới (${today}) — reset mốc so sánh (mốc cũ = 0), đưa ` +
+          `${rollover.resetConfigs} ngưỡng riêng về ngưỡng chung, xoá ${removed} ` +
+          `nhóm đã tắt tự động của hôm qua (không bật lại).`,
+      });
+      try {
+        await notifyTelegram(
+          settings,
+          `📅 <b>SANG NGÀY MỚI</b> 📅\n` +
+            `- Đã reset mốc đếm KQ (mốc cũ = 0)\n` +
+            `- Đã đưa ${rollover.resetConfigs} ngưỡng riêng của nhóm về ngưỡng chung\n` +
+            `- Đã xoá ${removed} nhóm đã tắt tự động của hôm qua (không bật lại)\n` +
+            `- Ngày mới sẽ nâng ngưỡng theo toàn bộ KQ phát sinh trong ngày`
+        );
+      } catch {
+        /* bỏ qua lỗi Telegram */
+      }
+    }
+  } catch (e) {
+    console.error("Lỗi xử lý sang ngày mới:", e);
+  }
+
+  if (readOnly) {
+    // ⭐ Chế độ CHỈ ĐỌC:
+    //   - KHÔNG nâng ngưỡng, KHÔNG tắt nhóm, KHÔNG bật lại nhóm.
+    //   - Nhóm CHƯA có mốc → ghi "mốc nền" = 0 (để lần quét thật sau coi
+    //     mốc cũ = 0 và nâng theo toàn bộ KQ, giống "sang ngày mới").
+    try {
+      await autoPauseEmployee(settings, { readOnly: true });
+    } catch (e) {
+      console.error("Lỗi quét chỉ đọc:", e);
+    }
+    return { actions: [], skipped: false, data, readOnly: true };
   }
 
   const claimed = await claimPause(settings.ownerKey, force);
@@ -1847,24 +2377,55 @@ export async function recordEmployeeSamples(ownerKey, employeeName, items) {
   }
 }
 
-export async function syncAdsetConfigs(ownerKey, monitored) {
+/**
+ * Đồng bộ cấu hình ngưỡng riêng từng nhóm (dùng cho trang Cấu hình).
+ *
+ * ⭐ Cờ `__custom`: đánh dấu nhóm mà USER đã TAY đặt ngưỡng riêng
+ *   (maxPrice/maxCpm/maxCpc khác ngưỡng chung) → cơ chế "lan ngưỡng chung"
+ *   sẽ KHÔNG ghi đè nhóm này.
+ *
+ * @param {string} ownerKey
+ * @param {Array} monitored
+ * @param {object} globalCfg { maxPrice, maxCpm, maxCpc } — ngưỡng chung hiện tại
+ */
+export async function syncAdsetConfigs(ownerKey, monitored, globalCfg = {}) {
   await connectDB();
+  const gPrice = toNumber(globalCfg.maxPrice);
+  const gCpm = toNumber(globalCfg.maxCpm);
+  const gCpc = toNumber(globalCfg.maxCpc);
+
   for (const m of monitored || []) {
     if (!m.adsetId) continue;
+
+    const maxPrice = toNumber(m.maxPrice);
+    const maxCpm = toNumber(m.maxCpm);
+    const maxCpc = toNumber(m.maxCpc);
+
+    // Nhóm có ngưỡng riêng khác ngưỡng chung → user đã tự đặt.
+    const isCustom =
+      (gPrice > 0 && maxPrice > 0 && maxPrice !== gPrice) ||
+      (gCpm > 0 && maxCpm > 0 && maxCpm !== gCpm) ||
+      (gCpc > 0 && maxCpc > 0 && maxCpc !== gCpc);
+
+    const patch = {
+      adsetName: m.name || "",
+      accountId: m.accountId || "",
+      maxSpend: toNumber(m.maxSpend),
+      maxPrice,
+      maxCpm,
+      maxCpc,
+      updatedAt: new Date(),
+    };
+    if (isCustom) patch.__custom = true;
+    else patch.__custom = false;
+
     await CampAdsetConfig.findOneAndUpdate(
       { ownerKey, adsetId: m.adsetId },
       {
-        $set: {
-          adsetName: m.name || "",
-          accountId: m.accountId || "",
-          maxSpend: toNumber(m.maxSpend),
-          maxPrice: toNumber(m.maxPrice),
-          maxCpm: toNumber(m.maxCpm),
-          updatedAt: new Date(),
-        },
+        $set: patch,
         $setOnInsert: { ownerKey, adsetId: m.adsetId },
       },
-      { upsert: true }
+      { upsert: true, strict: false }
     );
   }
 }

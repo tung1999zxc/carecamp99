@@ -45,8 +45,13 @@ const CampSettingsSchema = new Schema(
     maxSpend: { type: Number, default: 10000 }, // ngưỡng tiêu
     maxPrice: { type: Number, default: 12000 }, // ngưỡng giá/KQ (CPR|CPL|CPC)
     maxCpm: { type: Number, default: 50000 }, // ngưỡng CPM
+    maxCpc: { type: Number, default: 800 }, // ngưỡng CPC (chỉ dùng ở chế độ "Kết hợp CPC")
     useCpl: { type: Boolean, default: false },
     useCpc: { type: Boolean, default: false },
+    // ⭐ Chế độ "Kết hợp CPC" (giống extension): CPC là điều kiện RIÊNG so với
+    //   maxCpc → tắt nhóm khi đồng thời: tiêu > maxSpend VÀ giá > maxPrice
+    //   VÀ CPC > maxCpc VÀ CPM > maxCpm (4 điều kiện).
+    useCpcCombo: { type: Boolean, default: false },
     pauseCampaignToo: { type: Boolean, default: false },
     isRunning: { type: Boolean, default: false },
     adsetIds: { type: [String], default: [] }, // nhóm đang được giám sát
@@ -54,7 +59,22 @@ const CampSettingsSchema = new Schema(
     // Nhóm đã bị hệ thống tắt tự động — chờ FB cập nhật lại chỉ số,
     // nếu vẫn nằm trong ngưỡng cho phép thì bật lại.
     autoPaused: { type: Array, default: [] },
-    prevResults: { type: Schema.Types.Mixed, default: {} }, // số KQ lần quét trước
+    // Số KQ lần quét trước — TÁCH THEO KÊNH SỐ (giống extension).
+    //   prevInbox   : số hội thoại Inbox thật (chế độ CPL)
+    //   prevMessages : số "Tin nhắn" của Meta insights (chế độ CPR/mặc định)
+    //   prevClick   : số Click Link (chế độ CPC)
+    // Tách riêng để đổi chế độ (CPR ↔ CPL ↔ CPC) không sinh "diff oan".
+    prevInbox: { type: Schema.Types.Mixed, default: {} },
+    prevMessages: { type: Schema.Types.Mixed, default: {} },
+    prevClick: { type: Schema.Types.Mixed, default: {} },
+    prevResults: { type: Schema.Types.Mixed, default: {} }, // LEGACY — chỉ dùng để migrate 1 lần
+    prevMigrated: { type: Boolean, default: false }, // đã migrate prevResults → kênh số chưa
+    // ⭐ Khoá chống nâng 2 lần (dùng chung cron + tab trình duyệt).
+    //   Key = `${channel}:${adsetId}`, value = { ts: Date }
+    raiseLocks: { type: Schema.Types.Mixed, default: {} },
+    // ⭐ Khoá ngày của cơ chế "sang ngày mới" (reset mốc so sánh + đưa
+    //   ngưỡng riêng về ngưỡng chung + xoá danh sách đã tắt tự động của hôm qua).
+    dayKey: { type: String, default: "" }, // YYYY-MM-DD
     lastRunAt: { type: Date, default: null },
     // Lần đọc Graph gần nhất và snapshot nhóm, theo accountId.
     // Dùng để cron và tab trình duyệt không gọi trùng Meta.
@@ -76,7 +96,14 @@ const AdsetConfigSchema = new Schema(
     maxSpend: { type: Number, default: 0 },
     maxPrice: { type: Number, default: 0 },
     maxCpm: { type: Number, default: 0 },
+    maxCpc: { type: Number, default: 0 },
     prevResults: { type: Number, default: 0 },
+    // ⭐ Cờ "user đã tự đặt ngưỡng riêng" — cơ chế "lan ngưỡng chung" sẽ
+    //   KHÔNG ghi đè maxPrice/maxCpm/maxCpc của nhóm này.
+    //   maxSpend KHÔNG tính vào cờ này (hệ thống tự nâng theo số KQ mới).
+    __custom: { type: Boolean, default: false },
+    // Ngày đã reset về ngưỡng chung (idempotent khi sang ngày mới).
+    __day: { type: String, default: "" },
     updatedAt: { type: Date, default: Date.now },
   },
   { timestamps: true }
@@ -99,6 +126,7 @@ const CampLogSchema = new Schema(
         "manual_resume",
         "auto_enable",
         "quick_create",
+        "info",
         "error",
         "removed",
       ],
@@ -283,6 +311,9 @@ export const CampLog =
   const typePath = CampLog.schema.path("type");
   if (typePath?.enumValues && !typePath.enumValues.includes("quick_create")) {
     typePath.enumValues.push("quick_create");
+  }
+  if (typePath?.enumValues && !typePath.enumValues.includes("info")) {
+    typePath.enumValues.push("info");
   }
 }
 export const CampDailyStat =

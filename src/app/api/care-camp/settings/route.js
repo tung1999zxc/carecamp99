@@ -15,8 +15,10 @@ async function __GET(req) {
       maxSpend: s.maxSpend,
       maxPrice: s.maxPrice,
       maxCpm: s.maxCpm,
+      maxCpc: s.maxCpc,
       useCpl: s.useCpl,
       useCpc: s.useCpc,
+      useCpcCombo: s.useCpcCombo,
       isRunning: s.isRunning,
       adsetIds: s.adsetIds,
       lastRunAt: s.lastRunAt,
@@ -34,8 +36,10 @@ async function __PUT(req) {
   if (body.maxSpend !== undefined) patch.maxSpend = Number(body.maxSpend) || 0;
   if (body.maxPrice !== undefined) patch.maxPrice = Number(body.maxPrice) || 0;
   if (body.maxCpm !== undefined) patch.maxCpm = Number(body.maxCpm) || 0;
+  if (body.maxCpc !== undefined) patch.maxCpc = Number(body.maxCpc) || 0;
   if (body.useCpl !== undefined) patch.useCpl = !!body.useCpl;
   if (body.useCpc !== undefined) patch.useCpc = !!body.useCpc;
+  if (body.useCpcCombo !== undefined) patch.useCpcCombo = !!body.useCpcCombo;
   if (body.isRunning !== undefined) patch.isRunning = !!body.isRunning;
   if (body.adsetIds !== undefined)
     patch.adsetIds = Array.isArray(body.adsetIds) ? body.adsetIds.map(String) : [];

@@ -12,8 +12,10 @@ export const DEFAULT_SETTINGS = {
   maxSpend: 10000,
   maxPrice: 12000,
   maxCpm: 50000,
+  maxCpc: 800,
   useCpl: false,
   useCpc: false,
+  useCpcCombo: false,
   isRunning: false,
   adsetIds: [],
 };
@@ -30,7 +32,7 @@ export async function getSettings(ownerKey) {
 export async function saveSettings(ownerKey, patch) {
   await connectDB();
   const s = await getSettings(ownerKey);
-  const allowed = ["maxSpend", "maxPrice", "maxCpm", "useCpl", "useCpc", "isRunning", "adsetIds"];
+  const allowed = ["maxSpend", "maxPrice", "maxCpm", "maxCpc", "useCpl", "useCpc", "useCpcCombo", "isRunning", "adsetIds"];
   for (const k of allowed) {
     if (patch[k] !== undefined) s[k] = patch[k];
   }
