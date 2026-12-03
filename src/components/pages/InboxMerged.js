@@ -100,7 +100,13 @@ export default function InboxMerged() {
       body: JSON.stringify(payload),
     });
     const data = await readJson(res);
-    if (!res.ok || data.ok === false) throw new Error(data.error || "Lỗi xử lý");
+    if (!res.ok || data.ok === false) {
+      // Gắn luôn payload vào error để caller có thể đọc `results`/`errors`
+      // (ví dụ subscribe một phần thành công, một phần lỗi).
+      const err = new Error(data.error || "Lỗi xử lý");
+      err.payload = data;
+      throw err;
+    }
     return data;
   }, []);
 
@@ -385,8 +391,20 @@ export default function InboxMerged() {
       });
       const okCount = (data.results || []).length;
       const errs = data.errors || [];
+
       if (errs.length) {
-        setNotice({ type: "orange", text: errs.join(" · ") });
+        // Có Page lỗi nhưng cũng có Page thành công -> hiện cả hai,
+        // đừng báo chung chung "Lỗi xử lý" làm user mất thông tin.
+        if (okCount > 0) {
+          setNotice({
+            type: "orange",
+            text:
+              `${unsubscribe ? "🔇 Đã hủy" : "🔌 Đã bật"} webhook cho ${okCount}/${okCount + errs.length} Page. ` +
+              `Lỗi: ${errs.join(" · ")}`,
+          });
+        } else {
+          setError(errs.join(" · "));
+        }
       } else {
         setNotice({
           type: "green",
@@ -395,9 +413,13 @@ export default function InboxMerged() {
             : `🔌 Đã bật webhook cho ${okCount} Page`,
         });
       }
-      setTimeout(() => setNotice(null), 5000);
+      setTimeout(() => setNotice(null), 8000);
     } catch (e) {
-      setError(e.message);
+      // Server trả ok=false khi có Page lỗi -> dùng `errors` chi tiết nếu có.
+      const errs = e?.payload?.errors || [];
+      setError(
+        errs.length ? errs.join(" · ") : e.message || "Không bật được webhook"
+      );
     } finally {
       setSubscribing(false);
     }

@@ -116,6 +116,12 @@ async function __GET(req) {
     "pages_messaging",
   ].filter((s) => !scopes.includes(s));
 
+  // `pages_manage_metadata` KHÔNG bắt buộc cho Ads, nhưng BẮT BUỘC để đăng ký
+  // Page vào webhook Messenger (POST /{page-id}/subscribed_apps).
+  const missingWebhookScopes = ["pages_manage_metadata"].filter(
+    (s) => !scopes.includes(s)
+  );
+
   return NextResponse.json({
     ok: !info?.error,
     error: info?.error?.message || null,
@@ -125,6 +131,7 @@ async function __GET(req) {
     expiresAt: data.expires_at ? new Date(data.expires_at * 1000).toISOString() : null,
     scopes,
     missingScopes,
+    missingWebhookScopes,
     redirectUri: getRedirectUri(req),
     accounts: accounts.map((a) => ({
       id: a.id || a.account_id,

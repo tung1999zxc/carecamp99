@@ -150,7 +150,13 @@ async function __POST(req) {
         userToken: ctx.token,
         pages: active,
       });
-      return NextResponse.json({ ok: result.ok, ...result });
+      // Phải trả kèm `error` — frontend đọc `data.error` để hiển thị,
+      // nếu thiếu thì user chỉ thấy chữ "Lỗi xử lý" vô nghĩa.
+      return NextResponse.json({
+        ok: result.ok,
+        error: result.ok ? undefined : (result.errors || []).join(" · "),
+        ...result,
+      });
     }
 
     if (body.action === "unsubscribeWebhook") {
@@ -162,7 +168,11 @@ async function __POST(req) {
         pages: active,
         unsubscribe: true,
       });
-      return NextResponse.json({ ok: result.ok, ...result });
+      return NextResponse.json({
+        ok: result.ok,
+        error: result.ok ? undefined : (result.errors || []).join(" · "),
+        ...result,
+      });
     }
 
     if (body.action === "tag") {

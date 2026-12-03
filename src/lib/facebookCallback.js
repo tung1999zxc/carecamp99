@@ -59,7 +59,6 @@ export async function handleFacebookCallback(
 
     return popupHtml({ ok: false, message: msg });
   }
-
   if (!code) {
     const msg = "Không nhận được `code` từ Facebook.";
     return popupHtml({ ok: false, message: msg });
@@ -75,6 +74,24 @@ export async function handleFacebookCallback(
     tokenData = await exchangeCode(code, redirectUri);
   } catch (e) {
     const msg = `${e.message}\n\nThường do OAuth Redirect URI chưa khớp hoặc App Secret sai.\nRedirect URI cần đăng ký: ${redirectUri}`;
+    return popupHtml({ ok: false, message: msg });
+  }
+
+  // Kiem tra app cua token vua lay co khop voi FB_APP_ID trong .env hay khong.
+  // Day la loi hay gap nhat khi chuyen app: token cua app A khong dung duoc
+  // cho app B (Meta tra #100 'App_id ... did not match the Viewing App').
+  const appCheck = await checkTokenApp(tokenData.accessToken);
+  if (appCheck && appCheck.mismatch) {
+    const msg =
+      "Token vua lay thuoc app ID " +
+      appCheck.tokenAppId +
+      " nhung server dang cau hinh FB_APP_ID=" +
+      appCheck.envAppId +
+      ".\n\n" +
+      "Token cua app khac khong the dung de quan ly Page cua app nay.\n" +
+      "Hay lay lai token tu app " +
+      appCheck.envAppId +
+      " (nut 'Lay token tu dong'), hoac sua FB_APP_ID/FB_APP_SECRET trong .env cho khop.";
     return popupHtml({ ok: false, message: msg });
   }
 
@@ -104,6 +121,36 @@ export async function handleFacebookCallback(
 /* ------------------------------------------------------------------ *
  *  HTML helpers
  * ------------------------------------------------------------------ */
+/**
+ * Kiem tra app cua 1 access token co khop voi FB_APP_ID trong .env hay khong.
+ *
+ * @returns {Promise<{mismatch:boolean, tokenAppId:string, envAppId:string}>}
+ */
+async function checkTokenApp(token) {
+  const envAppId = String(process.env.FB_APP_ID || "").trim();
+  const secret = String(process.env.FB_APP_SECRET || "").trim();
+  if (!envAppId || !secret || !token) {
+    return { mismatch: false, tokenAppId: "", envAppId };
+  }
+  try {
+    const url =
+      "https://graph.facebook.com/v20.0/debug_token?input_token=" +
+      encodeURIComponent(token) +
+      "&access_token=" +
+      encodeURIComponent(envAppId + "|" + secret);
+    const res = await fetch(url, { cache: "no-store" });
+    const data = await res.json();
+    const tokenAppId = String(data?.data?.app_id || "").trim();
+    return {
+      mismatch: !!tokenAppId && tokenAppId !== envAppId,
+      tokenAppId,
+      envAppId,
+    };
+  } catch {
+    return { mismatch: false, tokenAppId: "", envAppId };
+  }
+}
+
 export function popupHtml(payload) {
   const json = JSON.stringify(payload).replace(/</g, "\\u003c");
   return htmlResponse(`<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Care Camp</title><style>body{font-family:'Segoe UI',system-ui;display:flex;align-items:center;justify-content:center;height:100vh;background:#f0f2f5;margin:0}

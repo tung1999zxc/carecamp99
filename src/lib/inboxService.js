@@ -964,6 +964,63 @@ function extractWebhookAttachments(msg) {
 }
 
 /**
+ * Dịch lỗi Meta thành thông báo tiếng Việt + gợi ý cách khắc phục.
+ *
+ * Bản thông báo gốc của Meta rất khó hiểu (ví dụ "(#200) User does not have
+ * sufficient administrative permission...") và không nói rõ phải làm gì,
+ * nên UI chỉ hiện một dòng lỗi vô nghĩa.
+ *
+ * @param {Error}  e   lỗi do graphPost ném ra (có `e.metaError`)
+ * @param {object} opt { pageName } để ghép tên Page vào thông báo
+ * @returns {string}
+ */
+export function explainMetaError(e, opt = {}) {
+  const me = e?.metaError || {};
+  const code = Number(me.code);
+  const sub = Number(me.error_subcode);
+  const raw = String(e?.message || "").trim();
+  const who = opt.pageName ? `Page "${opt.pageName}"` : "Page";
+  const low = raw.toLowerCase();
+
+  // Token bị vô hiệu hoá (đổi mật khẩu, Meta chặn phiên...)
+  if (code === 190) {
+    return `${who}: token không còn hợp lệ (${raw}). Hãy lấy lại Access Token mới.`;
+  }
+
+  // Thiếu quyền quản lý Page (cần cho subscribed_apps)
+  if (
+    (code === 200 || code === 10) &&
+    (low.includes("administrative permission") ||
+      low.includes("pages_manage_metadata") ||
+      low.includes("manage the object"))
+  ) {
+    return `${who}: token chưa có quyền quản lý Page (pages_manage_metadata). Cần cấp lại token với scope pages_manage_metadata và quyền truy cập đầy đủ vào Page.`;
+  }
+
+  // Phải dùng Page Access Token (không dùng được User Token)
+  if (code === 210) {
+    return `${who}: cần Page Access Token để đăng ký webhook (đang dùng User Token).`;
+  }
+
+  // Phải dùng User Access Token
+  if (code === 102) {
+    return `${who}: cần User Access Token để đăng ký webhook.`;
+  }
+
+  // Rate limit
+  if (code === 4 || code === 17 || code === 32 || code === 613) {
+    return `${who}: bị Meta giới hạn tần suất gọi API. Vui lòng thử lại sau vài phút.`;
+  }
+
+  // Sai tham số / endpoint không hỗ trợ
+  if (code === 100 || code === 2 || code === 1) {
+    return `${who}: Meta từ chối yêu cầu — ${raw || "kiểm tra lại Page ID và quyền của app"}.`;
+  }
+
+  return `${who}: ${raw || "Lỗi không xác định từ Meta"}`;
+}
+
+/**
  * Subscribe 1 Page vào webhook của app.
  *
  * Gọi `POST /{page-id}/subscribed_apps` với danh sách field cần theo dõi.
@@ -982,7 +1039,7 @@ export async function subscribePageToWebhook(pageId, token) {
     });
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: e?.message || "Lỗi subscribe" };
+    return { ok: false, error: explainMetaError(e) };
   }
 }
 
@@ -995,7 +1052,7 @@ export async function unsubscribePageFromWebhook(pageId, token) {
     await graphPost(`${pid}/subscribed_apps`, token, {});
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: e?.message || "Lỗi unsubscribe" };
+    return { ok: false, error: explainMetaError(e) };
   }
 }
 
@@ -1045,19 +1102,18 @@ export async function setWebhookSubscription({
 
     let token = "";
     try {
-      token = await resolvePageToken(
-        pid,
-        userToken,
-        row?.manualToken ? row?.pageToken || "" : "",
-        row?.pageToken || ""
-      );
+      // Ưu tiên token do user dán tay (manual) — token này luôn mới nhất.
+      const manual = row?.manualToken ? row?.pageToken || "" : "";
+      token = await resolvePageToken(pid, userToken, manual, row?.pageToken || "");
     } catch (e) {
-      errors.push(`${name}: ${e?.message || "Không lấy được token"}`);
+      errors.push(`${name}: ${explainMetaError(e, { pageName: name })}`);
       continue;
     }
 
     if (!token) {
-      errors.push(`${name}: chưa có Page Access Token`);
+      errors.push(
+        `${name}: chưa có Page Access Token. Bấm "Tải danh sách Page" rồi tick Page này, hoặc dán Page Access Token thủ công.`
+      );
       continue;
     }
 
@@ -1072,7 +1128,52 @@ export async function setWebhookSubscription({
     }
   }
 
+  // Gợi ý chung khi nhiều Page cùng lỗi do thiếu quyền.
+  const permissionErrors = errors.filter((e) =>
+    /pages_manage_metadata|quyền quản lý Page|token không còn hợp lệ/i.test(e)
+  );
+  if (permissionErrors.length && permissionErrors.length === errors.length) {
+    errors.push(
+      "💡 Gợi ý: cấp lại Access Token với scope `pages_manage_metadata` và bảo đảm bạn có quyền truy cập đầy đủ (Full Control) vào Page."
+    );
+  }
+
+  // Kiểm tra app của token có khớp app trong .env không.
+  // Đây là nguyên nhân hay gặp nhất: token lấy từ app A (chatboxHKT) nhưng
+  // .env trỏ FB_APP_ID của app B (AI ADS CARE) -> Meta chặn mọi thao tác
+  // quản lý Page của app B.
+  const mismatch = await checkAppMismatch(userToken);
+  if (mismatch) errors.push(mismatch);
+
   return { ok: errors.length === 0, results, errors };
+}
+
+/**
+ * So app của token đang dùng với `FB_APP_ID` trong .env.
+ *
+ * @returns {Promise<string>} chuỗi cảnh báo (rỗng nếu khớp / không kiểm tra được)
+ */
+async function checkAppMismatch(userToken) {
+  if (!userToken) return "";
+  const envAppId = String(process.env.FB_APP_ID || "").trim();
+  if (!envAppId) return "";
+
+  try {
+    const info = await graphGet("debug_token", userToken, {
+      input_token: userToken,
+    }).catch(() => null);
+    const tokenAppId = String(info?.data?.app_id || "").trim();
+    if (!tokenAppId || tokenAppId === envAppId) return "";
+
+    return (
+      `⚠️ Token đang dùng thuộc app ID ${tokenAppId}, nhưng .env đang cấu hình ` +
+      `FB_APP_ID=${envAppId}. Phải dùng CÙNG một app thì mới đăng ký webhook được. ` +
+      `Hãy lấy lại Access Token từ app ${envAppId} (nút "Lấy token tự động") ` +
+      `hoặc sửa FB_APP_ID/FB_APP_SECRET trong .env cho khớp.`
+    );
+  } catch {
+    return "";
+  }
 }
 
 /**
