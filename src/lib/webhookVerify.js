@@ -65,10 +65,21 @@ export function verifyMetaSignature(rawBody, signatureHeader) {
 
 /**
  * URL callback webhook để hiển thị cho user trong UI (tránh gõ sai).
+ *
+ * Ưu tiên `WEBHOOK_CALLBACK_URL` (khai báo riêng, chắc chắn đúng domain
+ * production) → `NEXT_PUBLIC_APP_URL` → origin của request hiện tại.
+ *
+ * @param {string} [reqOrigin] origin của request (fallback chính xác nhất)
  * @returns {string}
  */
-export function webhookCallbackUrl() {
+export function webhookCallbackUrl(reqOrigin = "") {
+  const explicit = String(process.env.WEBHOOK_CALLBACK_URL || "").replace(/\/+$/, "");
+  if (explicit) return `${explicit}/api/webhook/messenger`;
+
   const base = String(process.env.NEXT_PUBLIC_APP_URL || "").replace(/\/+$/, "");
-  if (!base) return "/api/webhook/messenger";
-  return `${base}/api/webhook/messenger`;
+  if (base) return `${base}/api/webhook/messenger`;
+
+  if (reqOrigin) return `${reqOrigin.replace(/\/+$/, "")}/api/webhook/messenger`;
+
+  return "/api/webhook/messenger";
 }

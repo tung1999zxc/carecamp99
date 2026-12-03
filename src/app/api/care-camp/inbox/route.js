@@ -3,6 +3,7 @@ import { withJsonErrors } from "@/lib/apiHandler";
 import { getUserFromRequest } from "@/lib/auth";
 import { getOwnerContext } from "@/lib/carecamp";
 import {
+  getAppWebhookStatus,
   getConversation,
   listConversations,
   listSelectedPages,
@@ -12,8 +13,10 @@ import {
   saveSelectedPages,
   sendReply,
   setWebhookSubscription,
+  subscribeAppToWebhook,
   subscribePageToWebhook,
   syncConversations,
+  unsubscribeAppFromWebhook,
   unsubscribePageFromWebhook,
   updateConversationTags,
   WEBHOOK_SUBSCRIBED_FIELDS,
@@ -51,13 +54,17 @@ async function __GET(req) {
 
     // Thông tin cấu hình webhook để UI hiển thị cho user.
     if (mode === "webhook") {
+      // Trạng thái đăng ký ở cấp app — bắt buộc để Meta gửi event về
+      // callback URL (subscribe từng Page chưa đủ).
+      const appStatus = await getAppWebhookStatus();
       return NextResponse.json({
         ok: true,
-        callbackUrl: webhookCallbackUrl(),
+        callbackUrl: webhookCallbackUrl(req.nextUrl?.origin || ""),
         subscribedFields: WEBHOOK_SUBSCRIBED_FIELDS,
         hasVerifyToken: !!String(
           process.env.META_WEBHOOK_VERIFY_TOKEN || ""
         ).trim(),
+        appWebhook: appStatus,
       });
     }
 
@@ -150,12 +157,23 @@ async function __POST(req) {
         userToken: ctx.token,
         pages: active,
       });
+
+      // Đăng ký callback ở CẤP APP — bắt buộc, nếu thiếu thì Meta không
+      // gửi event về callback URL dù từng Page đã subscribe thành công.
+      const appResult = await subscribeAppToWebhook();
+      const errors = [...(result.errors || [])];
+      if (!appResult.ok) {
+        errors.push("Đăng ký webhook cấp app: " + appResult.error);
+      }
+
       // Phải trả kèm `error` — frontend đọc `data.error` để hiển thị,
       // nếu thiếu thì user chỉ thấy chữ "Lỗi xử lý" vô nghĩa.
       return NextResponse.json({
-        ok: result.ok,
-        error: result.ok ? undefined : (result.errors || []).join(" · "),
-        ...result,
+        ok: errors.length === 0,
+        error: errors.length ? errors.join(" · ") : undefined,
+        results: result.results || [],
+        errors,
+        appSubscribed: !!appResult.ok,
       });
     }
 
@@ -168,10 +186,20 @@ async function __POST(req) {
         pages: active,
         unsubscribe: true,
       });
+
+      // Gỡ đăng ký callback ở cấp app cho khỏi nhận event thừa.
+      const appResult = await unsubscribeAppFromWebhook();
+      const errors = [...(result.errors || [])];
+      if (!appResult.ok) {
+        errors.push("Gỡ webhook cấp app: " + appResult.error);
+      }
+
       return NextResponse.json({
-        ok: result.ok,
-        error: result.ok ? undefined : (result.errors || []).join(" · "),
-        ...result,
+        ok: errors.length === 0,
+        error: errors.length ? errors.join(" · ") : undefined,
+        results: result.results || [],
+        errors,
+        appSubscribed: false,
       });
     }
 

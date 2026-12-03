@@ -15,6 +15,7 @@ import {
 } from "./models";
 import { baseHeaders, buildCookieHeader, resolveFbCookies } from "./metaFetch";
 import { emitInboxEvent } from "./inboxBus";
+import { webhookCallbackUrl, webhookVerifyToken } from "./webhookVerify";
 
 /**
  * Version Graph API cho phần hộp thư Messenger.
@@ -1018,6 +1019,132 @@ export function explainMetaError(e, opt = {}) {
   }
 
   return `${who}: ${raw || "Lỗi không xác định từ Meta"}`;
+}
+
+/**
+ * Đăng ký webhook ở CẤP APP (POST /{app-id}/subscriptions).
+ *
+ * Subscribe từng Page (`/{page-id}/subscribed_apps`) là chưa đủ: Meta chỉ
+ * gửi event về callback URL khi app đã đăng ký callback trước ở cấp app.
+ * Đây là bước hay bị bỏ sót nên webhook "bật" nhưng không nhận được tin.
+ *
+ * Cần APP ACCESS TOKEN (`{app_id}|{app_secret}`) chứ không phải user token.
+ *
+ * @returns {Promise<{ok:boolean, error?:string}>}
+ */
+export async function subscribeAppToWebhook() {
+  const appId = String(process.env.FB_APP_ID || "").trim();
+  const appSecret = String(process.env.FB_APP_SECRET || "").trim();
+  if (!appId || !appSecret) {
+    return { ok: false, error: "Thiếu FB_APP_ID/FB_APP_SECRET trong .env" };
+  }
+
+  const appToken = appId + "|" + appSecret;
+  try {
+    await graphPost(appId + "/subscriptions", appToken, {
+      object: "page",
+      callback_url: webhookCallbackUrl(),
+      verify_token: webhookVerifyToken(),
+      fields: WEBHOOK_SUBSCRIBED_FIELDS.join(","),
+    });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: explainMetaError(e) };
+  }
+}
+
+/**
+ * Gỡ đăng ký webhook ở cấp app.
+ *
+ * @returns {Promise<{ok:boolean, error?:string}>}
+ */
+export async function unsubscribeAppFromWebhook() {
+  const appId = String(process.env.FB_APP_ID || "").trim();
+  const appSecret = String(process.env.FB_APP_SECRET || "").trim();
+  if (!appId || !appSecret) {
+    return { ok: false, error: "Thiếu FB_APP_ID/FB_APP_SECRET trong .env" };
+  }
+
+  const appToken = appId + "|" + appSecret;
+  try {
+    // Meta yêu cầu DELETE (không phải POST) và cần callback_url để biết
+    // cần gỡ subscription nào.
+    const url = new URL(
+      `${INBOX_GRAPH_BASE}/${appId}/subscriptions`
+    );
+    url.searchParams.set("object", "page");
+    url.searchParams.set("callback_url", webhookCallbackUrl());
+    url.searchParams.set("access_token", appToken);
+
+    const res = await fetch(url.toString(), {
+      method: "DELETE",
+      headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", appToken))),
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data?.error) {
+      const err = new Error(data.error.message || "Lỗi Meta API");
+      err.metaError = data.error;
+      throw err;
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: explainMetaError(e) };
+  }
+}
+
+/**
+ * Đọc trạng thái đăng ký webhook ở cấp app.
+ *
+ * Dùng APP ACCESS TOKEN vì endpoint này không chấp nhận user token
+ * (Meta trả #15 "This method must be called with an app access_token").
+ *
+ * @returns {Promise<{ok:boolean, active:boolean, callbackUrl:string, fields:string[], error?:string}>}
+ */
+export async function getAppWebhookStatus() {
+  const appId = String(process.env.FB_APP_ID || "").trim();
+  const appSecret = String(process.env.FB_APP_SECRET || "").trim();
+  if (!appId || !appSecret) {
+    return {
+      ok: false,
+      active: false,
+      callbackUrl: "",
+      fields: [],
+      error: "Thiếu FB_APP_ID/FB_APP_SECRET trong .env",
+    };
+  }
+
+  const appToken = appId + "|" + appSecret;
+  try {
+    const url = new URL(`${INBOX_GRAPH_BASE}/${appId}/subscriptions`);
+    url.searchParams.set("access_token", appToken);
+    const res = await fetch(url.toString(), {
+      headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", appToken))),
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data?.error) {
+      const err = new Error(data.error.message || "Lỗi Meta API");
+      err.metaError = data.error;
+      throw err;
+    }
+    const sub = (data?.data || [])[0] || null;
+    return {
+      ok: true,
+      active: !!sub?.active,
+      callbackUrl: sub?.callback_url || "",
+      fields: (sub?.fields || []).map((f) => f.name),
+      error: "",
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      active: false,
+      callbackUrl: "",
+      fields: [],
+      error: explainMetaError(e),
+    };
+  }
 }
 
 /**

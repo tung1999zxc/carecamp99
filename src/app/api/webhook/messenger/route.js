@@ -3,6 +3,7 @@ import { handleWebhookPayload } from "@/lib/inboxService";
 import {
   isValidWebhookToken,
   verifyMetaSignature,
+  webhookVerifyToken,
 } from "@/lib/webhookVerify";
 
 export const dynamic = "force-dynamic";
@@ -30,9 +31,26 @@ export async function GET(req) {
     });
   }
 
-  console.warn(
-    "[webhook] Verify token không hợp lệ hoặc thiếu META_WEBHOOK_VERIFY_TOKEN."
-  );
+  // Báo rõ nguyên nhân để debug được ngay (Meta chỉ thấy status code).
+  const configured = webhookVerifyToken();
+  if (!configured) {
+    console.error(
+      "[webhook] THIẾU META_WEBHOOK_VERIFY_TOKEN trong biến môi trường (server). " +
+        "Hãy thêm vào .env / Vercel env rồi deploy lại."
+    );
+    return new Response("Forbidden: META_WEBHOOK_VERIFY_TOKEN chưa được cấu hình", {
+      status: 403,
+    });
+  }
+
+  if (mode !== "subscribe") {
+    console.warn(`[webhook] hub.mode = "${mode}" (cần "subscribe").`);
+  } else {
+    console.warn(
+      "[webhook] hub.verify_token không khớp META_WEBHOOK_VERIFY_TOKEN đang cấu hình."
+    );
+  }
+
   return new Response("Forbidden", { status: 403 });
 }
 

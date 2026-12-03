@@ -118,6 +118,8 @@ vercel --prod
 | `FB_REDIRECT_URI` | `https://<domain>/api/care-camp/facebook/callback` — phải đăng ký trong Meta Developers |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | fallback chung (khuyến nghị để trống, mỗi người tự cấu hình) |
 | `META_GRAPH_VERSION` | mặc định `v20.0` |
+| `META_WEBHOOK_VERIFY_TOKEN` | token tự chọn cho webhook — **bắt buộc** nếu dùng webhook |
+| `WEBHOOK_CALLBACK_URL` | `https://<domain>` — URL callback webhook (dùng cho UI + đăng ký Meta) |
 
 **Sau khi deploy:**
 
@@ -163,9 +165,15 @@ Ngoài cơ chế **pull** (bấm "LÀM MỚI HỘP THƯ" → gọi Graph API), h
 
 ```env
 META_WEBHOOK_VERIFY_TOKEN=<chuỗi-tự-chọn>
+WEBHOOK_CALLBACK_URL=https://<domain-của-bạn>
 ```
 
 `FB_APP_SECRET` (đã có sẵn) được dùng để verify chữ ký `X-Hub-Signature-256`.
+
+> ⚠️ **Bắt buộc thêm cả 2 biến trên vào Vercel env** rồi deploy lại.
+> Thiếu `META_WEBHOOK_VERIFY_TOKEN` → Meta gọi `GET` bị **403** (webhook không
+> bao giờ verify được). Thiếu `WEBHOOK_CALLBACK_URL` → UI hiển thị sai URL
+> (có thể ra `localhost`) khiến bạn đăng ký sai trong Meta Developers.
 
 ### 8.2. Cần public HTTPS
 

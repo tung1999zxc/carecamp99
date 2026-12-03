@@ -154,11 +154,18 @@ export default function InboxMerged() {
   }, [loadSelected, loadConversations, folder]);
 
   /* ---------------- Lấy thông tin cấu hình webhook ---------------- */
-  useEffect(() => {
-    apiGet("?mode=webhook")
-      .then((d) => setWebhookInfo(d))
-      .catch(() => {});
+  const loadWebhookInfo = useCallback(() => {
+    return apiGet("?mode=webhook")
+      .then((d) => {
+        setWebhookInfo(d);
+        return d;
+      })
+      .catch(() => null);
   }, [apiGet]);
+
+  useEffect(() => {
+    loadWebhookInfo();
+  }, [loadWebhookInfo]);
 
   /* ================================================================
    *  REALTIME — nhận tin nhắn mới từ webhook
@@ -422,6 +429,8 @@ export default function InboxMerged() {
       );
     } finally {
       setSubscribing(false);
+      // Cập nhật lại trạng thái đăng ký webhook ở cấp app cho UI.
+      loadWebhookInfo();
     }
   }
 
@@ -681,13 +690,41 @@ export default function InboxMerged() {
         <div>
           <b>Subscribe fields:</b>{" "}
           <code>{(webhookInfo?.subscribedFields || []).join(", ")}</code>
-          {webhookInfo && !webhookInfo.hasVerifyToken && (
-            <span style={{ color: "#b45309" }}>
-              {" "}
-              ⚠️ Thiếu <code>META_WEBHOOK_VERIFY_TOKEN</code> trong .env
-            </span>
-          )}
         </div>
+        {webhookInfo?.appWebhook && (
+          <div
+            style={{
+              color: webhookInfo.appWebhook.active ? "#1a7f37" : "#b45309",
+              fontWeight: 700,
+            }}
+          >
+            {webhookInfo.appWebhook.active ? (
+              <>
+                ✅ Đã đăng ký callback ở cấp app
+                {webhookInfo.appWebhook.callbackUrl && (
+                  <> → <code>{webhookInfo.appWebhook.callbackUrl}</code></>
+                )}
+              </>
+            ) : (
+              <>
+                ⚠️ Chưa đăng ký webhook ở cấp app — Meta sẽ KHÔNG gửi tin nhắn
+                về callback URL. Bấm "BẬT WEBHOOK" bên dưới để đăng ký.
+                {webhookInfo.appWebhook.error && (
+                  <div style={{ fontWeight: 400, marginTop: 2 }}>
+                    {webhookInfo.appWebhook.error}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+        {webhookInfo && !webhookInfo.hasVerifyToken && (
+          <div style={{ color: "#b45309", fontWeight: 700 }}>
+            ⚠️ Server chưa có <code>META_WEBHOOK_VERIFY_TOKEN</code> — Meta sẽ
+            không verify được callback (lỗi 403). Thêm biến này vào .env (local)
+            và Vercel env (production), rồi deploy lại.
+          </div>
+        )}
         <div style={{ marginTop: 6, display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button
             className="btn btn-blue btn-sm"
