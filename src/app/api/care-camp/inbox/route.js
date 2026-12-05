@@ -5,6 +5,7 @@ import { getOwnerContext } from "@/lib/carecamp";
 import {
   getAppWebhookStatus,
   getConversation,
+  getConversationInsights,
   listConversations,
   listSelectedPages,
   listUserPages,
@@ -77,6 +78,17 @@ async function __GET(req) {
       );
       if (!conv) return NextResponse.json({ error: "Không tìm thấy hội thoại" }, { status: 404 });
       return NextResponse.json({ ok: true, conversation: conv });
+    }
+
+    // Chi tiết sự kiện bổ sung (nguồn khách, optin/out, handover,
+    // trạng thái giao/đọc, cảm xúc, postback) của 1 hội thoại.
+    if (mode === "insights") {
+      const id = url.searchParams.get("conversationId") || "";
+      const data = await getConversationInsights(ctx.ownerKey, id);
+      if (!data) {
+        return NextResponse.json({ error: "Không tìm thấy hội thoại" }, { status: 404 });
+      }
+      return NextResponse.json({ ok: true, insights: data });
     }
 
     // Lazy-load tin nhắn: mỗi lần 10 tin.

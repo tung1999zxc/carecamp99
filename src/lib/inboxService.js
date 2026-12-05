@@ -9,8 +9,13 @@
 import { connectDB } from "./db";
 import {
   InboxConversation,
+  InboxConversationInsight,
   InboxConversationMap,
+  InboxLabel,
+  InboxMessageReaction,
+  InboxMessageStatus,
   InboxPage,
+  InboxPostback,
   WebhookEvent,
 } from "./models";
 import { baseHeaders, buildCookieHeader, resolveFbCookies } from "./metaFetch";
@@ -442,6 +447,12 @@ export async function listConversations(
     participants: r.participants || [],
     // Không trả messages ở list (rất nặng) — client gọi /messages khi mở hội thoại
     messageCount: Array.isArray(r.messages) ? r.messages.length : 0,
+    // --- Dữ liệu bổ sung từ webhook ---
+    optedIn: r.optedIn !== false,
+    referralSource: r.referralSource || "",
+    referralSourceId: r.referralSourceId || "",
+    referralRefType: r.referralRefType || "",
+    metaLabels: r.metaLabels || [],
   }));
 }
 
@@ -474,6 +485,93 @@ export async function getConversation(ownerKey, conversationId, folder = "") {
     participants: r.participants || [],
     messageCursor: r.messageCursor || "",
     hasMoreMessages: r.hasMoreMessages !== false,
+    // --- Dữ liệu bổ sung từ webhook ---
+    optedIn: r.optedIn !== false,
+    referralSource: r.referralSource || "",
+    referralSourceId: r.referralSourceId || "",
+    referralRefType: r.referralRefType || "",
+    metaLabels: r.metaLabels || [],
+    lastDeliveredMid: r.lastDeliveredMid || "",
+    lastReadMid: r.lastReadMid || "",
+  };
+}
+
+/**
+ * Lấy chi tiết sự kiện bổ sung của 1 hội thoại (nguồn khách, optin/out,
+ * handover) + trạng thái giao/đọc của các tin đã gửi.
+ *
+ * @returns {Promise<object|null>}
+ */
+export async function getConversationInsights(ownerKey, conversationId) {
+  await connectDB();
+  const cid = String(conversationId || "");
+  if (!cid) return null;
+
+  const conv = await InboxConversation.findOne({
+    ownerKey,
+    conversationId: cid,
+  })
+    .select("pageId optedIn referralSource referralSourceId referralRefType metaLabels")
+    .lean();
+  if (!conv) return null;
+
+  const insights = await InboxConversationInsight.find({ ownerKey, conversationId: cid })
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .lean();
+
+  const statuses = await InboxMessageStatus.find({ ownerKey, conversationId: cid })
+    .sort({ updatedAt: -1 })
+    .limit(200)
+    .lean();
+
+  const reactions = await InboxMessageReaction.find({ ownerKey, conversationId: cid })
+    .sort({ updatedAt: -1 })
+    .limit(200)
+    .lean();
+
+  const postbacks = await InboxPostback.find({ ownerKey, conversationId: cid })
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .lean();
+
+  return {
+    conversationId: cid,
+    pageId: conv.pageId || "",
+    optedIn: conv.optedIn !== false,
+    referralSource: conv.referralSource || "",
+    referralSourceId: conv.referralSourceId || "",
+    referralRefType: conv.referralRefType || "",
+    metaLabels: conv.metaLabels || [],
+    insights: insights.map((i) => ({
+      kind: i.kind,
+      source: i.source || "",
+      sourceId: i.sourceId || "",
+      sourceUrl: i.sourceUrl || "",
+      refType: i.refType || "",
+      headline: i.headline || "",
+      action: i.action || "",
+      detail: i.detail || "",
+      eventTime: i.eventTime || i.createdAt,
+    })),
+    statuses: statuses.map((s) => ({
+      messageId: s.messageId,
+      delivered: !!s.delivered,
+      deliveredAt: s.deliveredAt,
+      read: !!s.read,
+      readAt: s.readAt,
+    })),
+    reactions: reactions.map((r) => ({
+      messageId: r.messageId,
+      reaction: r.reaction || "",
+      action: r.action || "",
+    })),
+    postbacks: postbacks.map((p) => ({
+      payload: p.payload,
+      title: p.title || "",
+      kind: p.kind || "",
+      createdAt: p.createdAt,
+    })),
   };
 }
 
@@ -680,6 +778,17 @@ export async function sendReply({
   }
   if (!conv) conv = await InboxConversation.findOne(base);
   if (!conv) throw new Error("Không tìm thấy hội thoại");
+
+  // ⚠️ Từ chối gửi cho khách đã opt-out.
+  // Khách bấm "Stop" / chặn Page -> Meta gửi `messaging_optouts` -> ta đánh
+  // dấu `optedIn = false`. Gửi tiếp sẽ vi phạm chính sách Meta và có thể
+  // bị hạn chế app. Nên chặn ngay tại đây.
+  if (conv.optedIn === false) {
+    throw new Error(
+      "Khách này đã từ chối nhận tin (opt-out) — không được gửi tiếp. " +
+        "Hãy vào Messenger để xác nhận lại trước khi gửi."
+    );
+  }
 
   const pageRow = await InboxPage.findOne({
     ownerKey,
@@ -1183,11 +1292,40 @@ export async function unsubscribePageFromWebhook(pageId, token) {
   }
 }
 
-/** Các field webhook đang theo dõi. */
+/**
+ * Các field webhook đang theo dõi.
+ *
+ * ⚠️ Meta chỉ gửi event nếu field được subscribe ở CẢ HAI cấp:
+ *    - cấp app  : POST /{app-id}/subscriptions      (app access token)
+ *    - cấp page : POST /{page-id}/subscribed_apps   (page access token)
+ *  Nên danh sách này dùng chung cho cả hai (xem subscribeAppToWebhook
+ *  và subscribePageToWebhook).
+ *
+ * Giải thích từng field:
+ *   messages            - khách nhắn tin vào Page (event có `message`)
+ *   message_echoes      - tin do CHÍNH Page gửi (event có `message` + is_echo)
+ *   message_deliveries  - tin đã giao tới khách (event có `delivery`)
+ *   message_reads       - khách đã đọc tin (event có `read`)
+ *   message_reactions   - khách react tin (event có `reaction`)
+ *   messaging_postbacks - bấm nút / Get Started / menu (event có `postback`)
+ *   messaging_referrals - khách đến từ quảng cáo / m.me (event có `referral`)
+ *   messaging_handovers - bàn giao hội thoại (event có `handover`)
+ *   messaging_optins    - khách đồng ý nhận tin (event có `optin`)
+ *   messaging_optouts   - khách từ chối / chặn (event có `optout`)
+ *   inbox_labels        - gắn/gỡ nhãn khách (event ở `entry.changes[]`)
+ */
 export const WEBHOOK_SUBSCRIBED_FIELDS = [
   "messages",
-  "messaging_postbacks",
+  "message_echoes",
+  "message_deliveries",
+  "message_reads",
   "message_reactions",
+  "messaging_postbacks",
+  "messaging_referrals",
+  "messaging_handovers",
+  "messaging_optins",
+  "messaging_optouts",
+  "inbox_labels",
 ];
 
 /**
@@ -1323,6 +1461,448 @@ export async function findOwnersByPage(pageId) {
   }));
 }
 
+/* ================================================================== *
+ *  HANDLER CÁC LOẠI EVENT WEBHOOK MỚI
+ *
+ *  Meta gửi mỗi loại event với một "hình dạng" khác nhau trong
+ *  `entry.messaging[]`. Hàm cũ chỉ xử lý `evt.message` nên mọi event
+ *  còn lại bị `continue` vứt đi.
+ *
+ *  Bảng mapping:
+ *    evt.message   -> messages / message_echoes   (đã xử lý ở trên)
+ *    evt.delivery  -> message_deliveries
+ *    evt.read      -> message_reads
+ *    evt.reaction  -> message_reactions
+ *    evt.postback  -> messaging_postbacks
+ *    evt.referral  -> messaging_referrals
+ *    evt.handover  -> messaging_handovers
+ *    evt.optin     -> messaging_optins
+ *    evt.optout    -> messaging_optouts
+ *    entry.changes -> inbox_labels (và feed nếu bật)
+ * ================================================================== */
+
+/**
+ * Ghi trạng thái giao/đọc của 1 tin Page đã gửi.
+ *
+ * `message_deliveries` -> evt.delivery.mid
+ * `message_reads`      -> evt.read.mid
+ */
+async function handleDeliveryOrRead({
+  ownerKey,
+  pageId,
+  psid,
+  mid,
+  delivered = false,
+  read = false,
+  eventTime = null,
+}) {
+  await connectDB();
+  const messageId = String(mid || "").trim();
+  if (!messageId) return false;
+
+  // Tra conversationId từ cache map (không gọi API để giữ webhook nhanh).
+  const map = await InboxConversationMap.findOne({ ownerKey, pageId, psid })
+    .select("conversationId")
+    .lean();
+
+  const set = { pageId, psid, conversationId: map?.conversationId || "" };
+  const now = eventTime || new Date();
+
+  // ⚠️ `ownerKey` nằm trong filter nên KHÔNG được đưa vào `$set`/`$setOnInsert`
+  // cùng lúc — MongoDB báo "Updating the path 'ownerKey' would create a conflict".
+  await InboxMessageStatus.findOneAndUpdate(
+    { ownerKey, messageId },
+    {
+      $set: {
+        ...set,
+        ...(delivered ? { delivered: true, deliveredAt: now } : {}),
+        ...(read ? { read: true, readAt: now } : {}),
+      },
+      $setOnInsert: { ownerKey, messageId },
+    },
+    { upsert: true }
+  );
+
+  // Đánh dấu trực tiếp trên tin nhắn trong hội thoại để UI hiển thị
+  // tick "đã giao"/"đã đọc" mà không cần join bảng riêng.
+  if (map?.conversationId) {
+    await InboxConversation.updateOne(
+      { ownerKey, conversationId: map.conversationId, folder: "inbox" },
+      {
+        $set: delivered
+          ? { lastDeliveredMid: messageId }
+          : { lastReadMid: messageId },
+      }
+    );
+  }
+
+  return true;
+}
+
+/**
+ * Ghi cảm xúc của khách với tin Page đã gửi.
+ *
+ * Payload: evt.reaction = { mid, action, reaction, emoji }
+ *   action = "react" | "unreact"
+ */
+async function handleReaction({ ownerKey, pageId, psid, reaction }) {
+  await connectDB();
+  const mid = String(reaction?.mid || "").trim();
+  if (!mid) return false;
+
+  const action = String(reaction?.action || "react").trim();
+  const emoji = String(reaction?.reaction || reaction?.emoji || "").trim();
+
+  const map = await InboxConversationMap.findOne({ ownerKey, pageId, psid })
+    .select("conversationId")
+    .lean();
+
+  if (action === "unreact") {
+    await InboxMessageReaction.deleteOne({ ownerKey, messageId: mid, psid });
+  } else {
+    // ⚠️ `ownerKey`/`psid`/`messageId` nằm trong filter -> không được set lại
+    // trong `$set` (MongoDB báo "Updating the path ... would create a conflict").
+    await InboxMessageReaction.findOneAndUpdate(
+      { ownerKey, messageId: mid, psid },
+      {
+        $set: {
+          pageId,
+          conversationId: map?.conversationId || "",
+          reaction: emoji,
+          action,
+        },
+        $setOnInsert: { ownerKey, messageId: mid, psid },
+      },
+      { upsert: true }
+    );
+  }
+
+  return true;
+}
+
+/**
+ * Ghi postback (bấm nút).
+ *
+ * Payload: evt.postback = { title, payload }
+ */
+async function handlePostback({ ownerKey, pageId, psid, postback, conversationId = "" }) {
+  await connectDB();
+  const payload = String(postback?.payload || "").trim();
+  if (!payload) return false;
+
+  const map = await InboxConversationMap.findOne({ ownerKey, pageId, psid })
+    .select("conversationId")
+    .lean();
+
+  await InboxPostback.create({
+    ownerKey,
+    pageId,
+    conversationId: conversationId || map?.conversationId || "",
+    psid,
+    title: String(postback?.title || "").slice(0, 200),
+    payload: payload.slice(0, 500),
+    kind: String(postback?.kind || "postback").slice(0, 50),
+  });
+
+  return true;
+}
+
+/**
+ * Ghi nguồn khách (messaging_referrals).
+ *
+ * Payload: evt.referral = { source, source_id, ref, source_url, ad_id, ... }
+ *   source = "ad" | "post" | "m.me" ...
+ *
+ * Đây là dữ liệu quan trọng nhất trong nhóm này: biết khách đến từ
+ * quảng cáo nào → đo được ROI từng chiến dịch.
+ */
+async function handleReferral({
+  ownerKey,
+  pageId,
+  psid,
+  referral,
+  conversationId = "",
+}) {
+  await connectDB();
+  const source = String(referral?.source || "").trim();
+  const sourceId = String(
+    referral?.source_id || referral?.ad_id || referral?.post_id || ""
+  ).trim();
+
+  const map = await InboxConversationMap.findOne({ ownerKey, pageId, psid })
+    .select("conversationId")
+    .lean();
+  const cid = conversationId || map?.conversationId || "";
+
+  await InboxConversationInsight.create({
+    ownerKey,
+    pageId,
+    conversationId: cid,
+    psid,
+    kind: "referral",
+    source,
+    sourceId,
+    sourceUrl: String(referral?.source_url || "").slice(0, 500),
+    refType: String(referral?.ref || "").slice(0, 50),
+    headline: String(referral?.headline || "").slice(0, 300),
+    body: String(referral?.body || "").slice(0, 300),
+    eventTime: new Date(),
+  });
+
+  // Ghi nguồn vào hội thoại để UI hiển thị nhanh.
+  if (cid) {
+    await InboxConversation.updateOne(
+      { ownerKey, conversationId: cid, folder: "inbox" },
+      {
+        $set: {
+          referralSource: source,
+          referralSourceId: sourceId,
+          referralRefType: String(referral?.ref || "").slice(0, 50),
+          referralAt: new Date(),
+        },
+      }
+    );
+  }
+
+  return true;
+}
+
+/**
+ * Ghi sự kiện opt-in / opt-out.
+ *
+ * ⚠️ `messaging_optouts` là thông tin BẮT BUỘC phải xử lý: nếu khách
+ * đã từ chối nhận tin mà bạn vẫn gửi → vi phạm chính sách Meta,
+ * có thể bị hạn chế app. Hệ thống sẽ từ chối gửi cho khách optedOut.
+ *
+ * Payload: evt.optin  = { ref, ... }
+ *           evt.optout = { type: "messaging" }
+ */
+async function handleOptEvent({
+  ownerKey,
+  pageId,
+  psid,
+  kind,
+  payload,
+  conversationId = "",
+}) {
+  await connectDB();
+  const map = await InboxConversationMap.findOne({ ownerKey, pageId, psid })
+    .select("conversationId")
+    .lean();
+  const cid = conversationId || map?.conversationId || "";
+
+  // "optout" -> optedIn = false ; "optin" -> optedIn = true
+  const optedIn = kind === "optin";
+
+  await InboxConversationInsight.create({
+    ownerKey,
+    pageId,
+    conversationId: cid,
+    psid,
+    kind,
+    action: String(payload?.type || payload?.ref || "").slice(0, 50),
+    eventTime: new Date(),
+  });
+
+  if (cid) {
+    await InboxConversation.updateOne(
+      { ownerKey, conversationId: cid, folder: "inbox" },
+      { $set: { optedIn, optInUpdatedAt: new Date() } }
+    );
+  }
+
+  return true;
+}
+
+/**
+ * Ghi sự kiện bàn giao hội thoại (messaging_handovers).
+ *
+ * Payload: evt.handover = { target: { type, id }, ... }
+ */
+async function handleHandover({ ownerKey, pageId, psid, handover, conversationId = "" }) {
+  await connectDB();
+  const map = await InboxConversationMap.findOne({ ownerKey, pageId, psid })
+    .select("conversationId")
+    .lean();
+  const cid = conversationId || map?.conversationId || "";
+
+  await InboxConversationInsight.create({
+    ownerKey,
+    pageId,
+    conversationId: cid,
+    psid,
+    kind: "handover",
+    action: String(handover?.target?.type || handover?.target?.id || "").slice(0, 100),
+    detail: JSON.stringify(handover || {}).slice(0, 1000),
+    eventTime: new Date(),
+  });
+
+  return true;
+}
+
+/**
+ * Ghi nhãn khách hàng (inbox_labels).
+ *
+ * ⚠️ Field này KHÔNG nằm trong `entry.messaging[]` mà nằm ở
+ * `entry.changes[]` với shape:
+ *   { field: "inbox_labels",
+ *     value: { user: { id: PSID }, action: "add"|"remove",
+ *              label: { id: LABEL_ID, page_label_name: "VIP" } } }
+ */
+async function handleInboxLabel({ ownerKey, pageId, change }) {
+  await connectDB();
+  const value = change?.value || {};
+  const psid = String(value?.user?.id || "").trim();
+  if (!psid) return false;
+
+  const labelId = String(value?.label?.id || "").trim();
+  const labelName = String(value?.label?.page_label_name || "").trim();
+  const action = String(value?.action || "").trim();
+
+  const map = await InboxConversationMap.findOne({ ownerKey, pageId, psid })
+    .select("conversationId")
+    .lean();
+  const cid = map?.conversationId || "";
+
+  if (labelId) {
+    // ⚠️ `ownerKey`/`pageId`/`psid`/`labelId` nằm trong filter -> không được
+    // set lại trong `$set` (MongoDB báo conflict).
+    await InboxLabel.findOneAndUpdate(
+      { ownerKey, pageId, psid, labelId },
+      {
+        $set: {
+          labelName,
+          action,
+          conversationId: cid,
+        },
+        $setOnInsert: { ownerKey, pageId, psid, labelId },
+      },
+      { upsert: true }
+    );
+  }
+
+  // Đồng bộ danh sách nhãn vào hội thoại.
+  if (cid) {
+    const labels = await InboxLabel.find({ ownerKey, pageId, psid })
+      .select("labelId labelName")
+      .lean();
+    await InboxConversation.updateOne(
+      { ownerKey, conversationId: cid, folder: "inbox" },
+      {
+        $set: {
+          metaLabels: labels.map((l) => ({ id: l.labelId, name: l.labelName })),
+        },
+      }
+    );
+  }
+
+  return true;
+}
+
+/**
+ * Xử lý các event webhook KHÔNG kèm `evt.message`.
+ *
+ * Mỗi loại event có 1 key riêng trong `evt`, nên ta dò lần lượt:
+ *   evt.delivery / evt.read / evt.reaction / evt.postback /
+ *   evt.referral / evt.handover / evt.optin / evt.optout
+ *
+ * @returns {Promise<boolean>} true nếu event đã được xử lý
+ */
+async function handleNonMessageEvent({ owners, pageId, evt, result }) {
+  const senderId = String(evt?.sender?.id || "");
+  const convIdPayload = String(evt?.conversation?.id || "");
+
+  // Xác định loại event và dữ liệu đi kèm.
+  let kind = "";
+  let payload = null;
+  if (evt?.delivery) {
+    kind = "message_deliveries";
+    payload = evt.delivery;
+  } else if (evt?.read) {
+    kind = "message_reads";
+    payload = evt.read;
+  } else if (evt?.reaction) {
+    kind = "message_reactions";
+    payload = evt.reaction;
+  } else if (evt?.postback) {
+    kind = "messaging_postbacks";
+    payload = evt.postback;
+  } else if (evt?.referral) {
+    kind = "messaging_referrals";
+    payload = evt.referral;
+  } else if (evt?.handover) {
+    kind = "messaging_handovers";
+    payload = evt.handover;
+  } else if (evt?.optin) {
+    kind = "messaging_optins";
+    payload = evt.optin;
+  } else if (evt?.optout) {
+    kind = "messaging_optouts";
+    payload = evt.optout;
+  } else {
+    return false;
+  }
+
+  // PSID: khách là người gửi, trừ handover (không có sender).
+  const psid = senderId;
+
+  // Dedupe: 1 event chỉ xử lý 1 lần cho mọi owner.
+  // ⚠️ Phải kèm `kind` vào eventId: `message_deliveries` và `message_reads`
+  // cùng dùng `mid` của 1 tin, nếu không có `kind` thì event "đã đọc" sẽ bị
+  // coi là trùng với event "đã giao" và bị bỏ qua.
+  const eventId = String(
+    `${pageId}_${kind}_${
+      payload?.mid ||
+      payload?.payload ||
+      payload?.source_id ||
+      `${psid}_${evt?.timestamp || ""}`
+    }`
+  );
+  const fresh = await markWebhookEvent(eventId);
+  if (!fresh) {
+    result.skipped += 1;
+    return true;
+  }
+
+  const eventTime = evt?.timestamp ? new Date(Number(evt.timestamp) * 1000) : null;
+
+  for (const owner of owners) {
+    try {
+      const base = {
+        ownerKey: owner.ownerKey,
+        pageId,
+        psid,
+        conversationId: convIdPayload,
+        eventTime,
+      };
+
+      if (kind === "message_deliveries") {
+        await handleDeliveryOrRead({ ...base, mid: payload?.mid, delivered: true });
+      } else if (kind === "message_reads") {
+        await handleDeliveryOrRead({ ...base, mid: payload?.mid, read: true });
+      } else if (kind === "message_reactions") {
+        await handleReaction({ ...base, reaction: payload });
+      } else if (kind === "messaging_postbacks") {
+        await handlePostback({ ...base, postback: payload });
+      } else if (kind === "messaging_referrals") {
+        await handleReferral({ ...base, referral: payload });
+      } else if (kind === "messaging_handovers") {
+        await handleHandover({ ...base, handover: payload });
+      } else if (kind === "messaging_optins") {
+        await handleOptEvent({ ...base, kind: "optin", payload });
+      } else if (kind === "messaging_optouts") {
+        await handleOptEvent({ ...base, kind: "optout", payload });
+      }
+
+      result.processed += 1;
+    } catch (e) {
+      result.errors.push(`${pageId}/${owner.ownerKey} [${kind}]: ${e?.message}`);
+    }
+  }
+
+  return true;
+}
+
 /**
  * Xử lý toàn bộ payload webhook của Meta.
  *
@@ -1349,7 +1929,20 @@ export async function handleWebhookPayload(body) {
       // Tin do chính Page gửi (is_echo) -> thường đã lưu lúc bấm GỬI,
       // nhưng vẫn nên ghi để không mất tin gửi từ thiết bị/điện thoại khác.
       const message = evt?.message;
-      if (!message) continue;
+
+      // --- Các event KHÔNG có `evt.message` ---
+      // Handler cũ `if (!message) continue` vứt sạch các event này.
+      if (!message) {
+        const handled = await handleNonMessageEvent({
+          owners,
+          pageId,
+          evt,
+          result,
+        });
+        if (handled) continue;
+        result.skipped += 1;
+        continue;
+      }
 
       const eventId = String(message.mid || `${pageId}_${evt.timestamp || ""}`);
 
@@ -1388,6 +1981,43 @@ export async function handleWebhookPayload(body) {
           else if (r.reason) result.errors.push(`${pageId}: ${r.reason}`);
         } catch (e) {
           result.errors.push(`${pageId}/${owner.ownerKey}: ${e?.message}`);
+        }
+      }
+    }
+
+    // --- `entry.changes[]` ---
+    // `inbox_labels` (và `feed` nếu sau này bật) KHÔNG nằm trong
+    // `entry.messaging[]` mà nằm ở đây, với shape khác hẳn.
+    const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+    for (const change of changes) {
+      const field = String(change?.field || "").trim();
+      if (field !== "inbox_labels") {
+        result.skipped += 1;
+        continue;
+      }
+
+      const labelEventId = String(
+        `${pageId}_inbox_labels_${change?.value?.user?.id || ""}_` +
+          `${change?.value?.label?.id || ""}_${change?.value?.action || ""}`
+      );
+      const fresh = await markWebhookEvent(labelEventId);
+      if (!fresh) {
+        result.skipped += 1;
+        continue;
+      }
+
+      for (const owner of owners) {
+        try {
+          await handleInboxLabel({
+            ownerKey: owner.ownerKey,
+            pageId,
+            change,
+          });
+          result.processed += 1;
+        } catch (e) {
+          result.errors.push(
+            `${pageId}/${owner.ownerKey} [inbox_labels]: ${e?.message}`
+          );
         }
       }
     }

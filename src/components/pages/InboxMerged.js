@@ -945,6 +945,42 @@ export default function InboxMerged() {
                 </div>
                 <div className="muted inbox-conv-page">📄 {c.pageName || c.pageId}</div>
                 <div className="muted inbox-conv-snippet">{c.snippet}</div>
+                {/* Nguồn khách (từ messaging_referrals) */}
+                {c.referralSource && (
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    🎯 Đến từ:{" "}
+                    <strong>
+                      {c.referralSource === "ad"
+                        ? "Quảng cáo"
+                        : c.referralSource === "post"
+                        ? "Bài đăng"
+                        : c.referralSource}
+                    </strong>
+                    {c.referralSourceId ? ` (#${c.referralSourceId})` : ""}
+                  </div>
+                )}
+                {/* Nhãn Meta (từ inbox_labels) */}
+                {(c.metaLabels || []).length > 0 && (
+                  <div className="conversation-tag-list">
+                    {(c.metaLabels || []).map((l) => (
+                      <span key={l.id} className="conversation-tag meta-label">
+                        🏷 {l.name || l.id}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {/* Khách đã opt-out -> không được gửi tin */}
+                {c.optedIn === false && (
+                  <div
+                    style={{
+                      color: "#b91c1c",
+                      fontWeight: 700,
+                      fontSize: 11,
+                    }}
+                  >
+                    ⛔ Khách đã từ chối nhận tin — không được gửi tiếp
+                  </div>
+                )}
                 {(c.tags || []).length > 0 && (
                   <div className="conversation-tag-list">
                     {(c.tags || []).map((t) => (
@@ -983,6 +1019,55 @@ export default function InboxMerged() {
               ))}
             </div>
           )}
+
+          {/* Cảnh báo khách đã opt-out (từ messaging_optouts) */}
+          {current && current.optedIn === false && (
+            <div
+              className="alert alert-red"
+              style={{ margin: "8px 14px 0", fontSize: 12 }}
+            >
+              ⛔ <strong>Khách đã từ chối nhận tin (opt-out).</strong> Meta đã gửi
+              sự kiện <code>messaging_optouts</code> — bạn không được gửi tin
+              cho khách này nữa, nếu không sẽ vi phạm chính sách và app có thể
+              bị hạn chế. Hãy vào Messenger để xác nhận lại trước khi gửi.
+            </div>
+          )}
+
+          {/* Nguồn khách + nhãn Meta */}
+          {current &&
+            (current.referralSource || (current.metaLabels || []).length > 0) && (
+              <div
+                className="muted"
+                style={{ padding: "8px 14px 0", fontSize: 11 }}
+              >
+                {current.referralSource && (
+                  <div>
+                    🎯 Nguồn khách:{" "}
+                    <strong>
+                      {current.referralSource === "ad"
+                        ? "Quảng cáo"
+                        : current.referralSource === "post"
+                        ? "Bài đăng"
+                        : current.referralSource}
+                    </strong>
+                    {current.referralSourceId
+                      ? ` (#${current.referralSourceId})`
+                      : ""}
+                    {current.referralRefType
+                      ? ` · ${current.referralRefType}`
+                      : ""}
+                  </div>
+                )}
+                {(current.metaLabels || []).length > 0 && (
+                  <div>
+                    🏷 Nhãn:{" "}
+                    {(current.metaLabels || [])
+                      .map((l) => l.name || l.id)
+                      .join(", ")}
+                  </div>
+                )}
+              </div>
+            )}
 
           <div
             className="inbox-messages"
@@ -1024,7 +1109,7 @@ export default function InboxMerged() {
               <textarea
                 placeholder="Nhập nội dung trả lời... (Enter gửi, Shift+Enter xuống dòng)"
                 value={reply}
-                disabled={!current}
+                disabled={!current || current.optedIn === false}
                 onChange={(e) => setReply(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
@@ -1035,7 +1120,12 @@ export default function InboxMerged() {
               />
               <button
                 className="btn btn-blue"
-                disabled={!current || sending || !reply.trim()}
+                disabled={
+                  !current ||
+                  sending ||
+                  !reply.trim() ||
+                  current.optedIn === false
+                }
                 onClick={sendMessage}
               >
                 {sending ? "⏳..." : "GỬI"}

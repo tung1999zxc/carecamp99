@@ -221,6 +221,23 @@ const InboxConversationSchema = new Schema(
     lastSyncedAt: { type: Date, default: null },
     // Nguồn tạo hội thoại: "pull" (đồng bộ qua Graph API) | "webhook" (push)
     source: { type: String, default: "pull" },
+    // --- Trạng thái quyền gửi tin (cập nhật từ messaging_optins/optouts) ---
+    // true = khách đã đồng ý nhận tin; false = khách đã từ chối/chặn.
+    // Rất quan trọng: KHÔNG được gửi tin cho khách đã opt-out.
+    optedIn: { type: Boolean, default: true },
+    optInUpdatedAt: { type: Date, default: null },
+    // --- Nguồn khách (cập nhật từ messaging_referrals) ---
+    // "ad" | "post" | "m.me" ... — biết khách đến từ quảng cáo nào.
+    referralSource: { type: String, default: "" },
+    referralSourceId: { type: String, default: "" },
+    referralRefType: { type: String, default: "" },
+    referralAt: { type: Date, default: null },
+    // --- Nhãn khách hàng (cập nhật từ inbox_labels) ---
+    metaLabels: { type: Array, default: [] }, // [{ id, name }]
+    // Tin nhắn mới nhất đã giao / đã đọc (cập nhật từ message_deliveries
+    // và message_reads) — dùng để UI hiển thị tick xanh.
+    lastDeliveredMid: { type: String, default: "" },
+    lastReadMid: { type: String, default: "" },
   },
   { timestamps: true }
 );
@@ -265,6 +282,132 @@ const WebhookEventSchema = new Schema(
 );
 WebhookEventSchema.index({ eventId: 1 }, { unique: true });
 WebhookEventSchema.index({ createdAt: -1 });
+
+/* ------------------------------------------------------------------ *
+ *  inbox_message_status — trạng thái tin nhắn đã gửi: đã giao / đã đọc
+ *
+ *  Bảng này tra theo `messageId` (mid) chứ không theo conversationId vì
+ *  mỗi tin có 1 trạng thái riêng (khách có thể đọc tin này nhưng chưa
+ *  đọc tin sau). Lưu kèm PSID để tra nhanh theo khách.
+ * ------------------------------------------------------------------ */
+const InboxMessageStatusSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    pageId: { type: String, default: "" },
+    messageId: { type: String, required: true }, // mid của tin do Page gửi
+    conversationId: { type: String, default: "" },
+    psid: { type: String, default: "" }, // khách nhận tin
+    delivered: { type: Boolean, default: false },
+    deliveredAt: { type: Date, default: null },
+    read: { type: Boolean, default: false },
+    readAt: { type: Date, default: null },
+  },
+  { timestamps: true }
+);
+InboxMessageStatusSchema.index(
+  { ownerKey: 1, messageId: 1 },
+  { unique: true }
+);
+InboxMessageStatusSchema.index({ ownerKey: 1, psid: 1 });
+
+/* ------------------------------------------------------------------ *
+ *  inbox_message_reactions — cảm xúc của khách với tin Page gửi
+ * ------------------------------------------------------------------ */
+const InboxMessageReactionSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    pageId: { type: String, default: "" },
+    messageId: { type: String, required: true }, // mid của tin bị react
+    conversationId: { type: String, default: "" },
+    psid: { type: String, default: "" },
+    reaction: { type: String, default: "" }, // emoji: 😀 ❤️ ...
+    action: { type: String, default: "" }, // react | unreact
+  },
+  { timestamps: true }
+);
+InboxMessageReactionSchema.index(
+  { ownerKey: 1, messageId: 1, psid: 1 },
+  { unique: true }
+);
+
+/* ------------------------------------------------------------------ *
+ *  inbox_conversation_insights — dữ liệu vòng đời khách hàng
+ *
+ *  Gom 4 loại sự kiện vào 1 bảng vì chúng đều gắn với 1 hội thoại:
+ *    - referral : khách đến từ quảng cáo / m.me (nguồn khách)
+ *    - optin    : khách đồng ý nhận tin
+ *    - optout   : khách từ chối / chặn (bắt buộc dừng gửi)
+ *    - handover : bàn giao hội thoại sang nhân viên thật
+ * ------------------------------------------------------------------ */
+const InboxConversationInsightSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    pageId: { type: String, default: "" },
+    conversationId: { type: String, default: "" },
+    psid: { type: String, default: "" },
+    kind: { type: String, required: true }, // referral | optin | optout | handover
+    // referral
+    source: { type: String, default: "" }, // ad | post | m.me ...
+    sourceId: { type: String, default: "" }, // ad_id / post_id
+    sourceUrl: { type: String, default: "" },
+    refType: { type: String, default: "" }, // ADS | RESELLER ...
+    headline: { type: String, default: "" },
+    body: { type: String, default: "" },
+    // optin / optout / handover
+    action: { type: String, default: "" }, // add | remove | ...
+    detail: { type: String, default: "" },
+    eventTime: { type: Date, default: null },
+  },
+  { timestamps: true }
+);
+InboxConversationInsightSchema.index(
+  { ownerKey: 1, kind: 1, psid: 1, eventTime: -1 }
+);
+InboxConversationInsightSchema.index({ ownerKey: 1, conversationId: 1 });
+
+/* ------------------------------------------------------------------ *
+ *  inbox_labels — nhãn khách hàng trong hộp thư Meta (Custom Labels)
+ *
+ *  Meta gửi event khi gắn/gỡ nhãn cho 1 PSID. Đồng bộ 2 chiều:
+ *  nhãn trong hệ thống này  <->  nhãn trong Meta Page Inbox.
+ * ------------------------------------------------------------------ */
+const InboxLabelSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    pageId: { type: String, default: "" },
+    psid: { type: String, required: true },
+    conversationId: { type: String, default: "" },
+    labelId: { type: String, required: true }, // ID nhãn phía Meta
+    labelName: { type: String, default: "" }, // page_label_name
+    action: { type: String, default: "" }, // add | remove
+  },
+  { timestamps: true }
+);
+InboxLabelSchema.index(
+  { ownerKey: 1, pageId: 1, psid: 1, labelId: 1 },
+  { unique: true }
+);
+
+/* ------------------------------------------------------------------ *
+ *  inbox_postbacks — sự kiện người dùng bấm nút (postback)
+ *
+ *  Gồm: nút Get Started, nút trong template, persistent menu,
+ *  quick reply, và phản hồi nút feedback.
+ * ------------------------------------------------------------------ */
+const InboxPostbackSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    pageId: { type: String, default: "" },
+    conversationId: { type: String, default: "" },
+    psid: { type: String, default: "" },
+    title: { type: String, default: "" },
+    payload: { type: String, required: true },
+    // Loại postback để phân biệt nguồn gửi sự kiện
+    kind: { type: String, default: "" }, // quick_reply | postback | ...
+  },
+  { timestamps: true }
+);
+InboxPostbackSchema.index({ ownerKey: 1, payload: 1, createdAt: -1 });
 
 /* ------------------------------------------------------------------ *
  *  fb_tokens — nhiều token Facebook trên một người (nhiều nick / BM)
@@ -374,6 +517,19 @@ export const InboxConversationMap =
 export const WebhookEvent =
   mongoose.models.WebhookEvent ||
   mongoose.model("WebhookEvent", WebhookEventSchema);
+export const InboxMessageStatus =
+  mongoose.models.InboxMessageStatus ||
+  mongoose.model("InboxMessageStatus", InboxMessageStatusSchema);
+export const InboxMessageReaction =
+  mongoose.models.InboxMessageReaction ||
+  mongoose.model("InboxMessageReaction", InboxMessageReactionSchema);
+export const InboxConversationInsight =
+  mongoose.models.InboxConversationInsight ||
+  mongoose.model("InboxConversationInsight", InboxConversationInsightSchema);
+export const InboxLabel =
+  mongoose.models.InboxLabel || mongoose.model("InboxLabel", InboxLabelSchema);
+export const InboxPostback =
+  mongoose.models.InboxPostback || mongoose.model("InboxPostback", InboxPostbackSchema);
 export const FbToken =
   mongoose.models.FbToken || mongoose.model("FbToken", FbTokenSchema);
 export const AdGroup =

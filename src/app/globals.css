@@ -697,6 +697,12 @@ tr:hover td { background: #fafbfc; }
   color: #1877f2;
 }
 
+/* Nhãn Meta (Custom Labels) — màu khác để phân biệt với tag nội bộ */
+.conversation-tag.meta-label {
+  background: #f3e8ff;
+  color: #7c3aed;
+}
+
 .chat-header {
   padding: 12px 16px;
   border-bottom: 1px solid #dddfe2;
