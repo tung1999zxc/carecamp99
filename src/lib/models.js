@@ -238,6 +238,21 @@ const InboxConversationSchema = new Schema(
     // và message_reads) — dùng để UI hiển thị tick xanh.
     lastDeliveredMid: { type: String, default: "" },
     lastReadMid: { type: String, default: "" },
+    // --- Trạng thái Auto-reply AI ---
+    // true = đã tự tắt AI cho hội thoại này (khách gửi địa chỉ / SĐT
+    // -> nhân viên thật phải xử lý tay). Người dùng có thể bật lại tay.
+    aiDisabled: { type: Boolean, default: false },
+    aiDisabledReason: { type: String, default: "" },
+    // msgId cuối cùng AI đã trả lời (chống trả lời trùng)
+    aiRepliedMsgId: { type: String, default: "" },
+    // Ngôn ngữ tự nhận diện: vi | ja | en | ko | th | id | ms
+    language: { type: String, default: "" },
+    // Mốc thời gian tin khách cuối cùng — dùng tính cửa sổ 24h của Meta
+    lastCustomerMsgAt: { type: Date, default: null },
+    // Thông tin đơn hàng phát hiện tự động (OCR ảnh / rule-based)
+    orderDetected: { type: Boolean, default: false },
+    orderAddress: { type: String, default: "" },
+    orderAmount: { type: String, default: "" },
   },
   { timestamps: true }
 );
@@ -480,6 +495,120 @@ const AdAccountProfileSchema = new Schema(
 );
 AdAccountProfileSchema.index({ ownerKey: 1, accountId: 1 }, { unique: true });
 
+/* ------------------------------------------------------------------ *
+ *  chatbot_configs — cấu hình Auto-reply AI + Tiếp thị lại (Re-marketing)
+ *
+ *  Mỗi bản ghi = 1 cấu hình cho 1 Page (pageId) hoặc cho TẤT CẢ Page
+ *  của owner (pageId = ""). Cấu hình per-Page ghi đè cấu hình global.
+ * ------------------------------------------------------------------ */
+const ChatbotConfigSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    pageId: { type: String, default: "" }, // "" = áp dụng cho mọi Page
+    pageName: { type: String, default: "" },
+
+    // ===== Auto-reply AI =====
+    enabled: { type: Boolean, default: false },
+    autoOffOnAddress: { type: Boolean, default: true },
+    autoOffOnPhone: { type: Boolean, default: true },
+    system: { type: String, default: "" },
+    baseUrl: { type: String, default: "https://api.openai.com/v1" },
+    model: { type: String, default: "gpt-4o-mini" },
+    apiKey: { type: String, default: "" },
+    priceImages: { type: [String], default: [] }, // ảnh báo giá đính kèm
+    replyStyle: { type: String, default: "" }, // gợi ý về giọng điệu
+
+    // ===== Cấu hình dùng chung cho MỌI bot =====
+    globalSystem: { type: String, default: "" },
+    globalReplyStyle: { type: String, default: "" },
+    globalApiKey: { type: String, default: "" },
+
+    // ===== Tiếp thị lại (Re-marketing) =====
+    marketingEnabled: { type: Boolean, default: false },
+    // Khoảng cách tối thiểu giữa 2 lần gửi cho cùng 1 khách (ms).
+    // Mặc định 2 tiếng — giống extension.
+    marketingIntervalMs: { type: Number, default: 2 * 60 * 60 * 1000 },
+    // Cửa sổ 24h của Meta: chỉ gửi cho khách còn trong cửa sổ này.
+    marketingWindowHours: { type: Number, default: 24 },
+    // map ngôn ngữ -> danh sách câu. Mỗi câu: { text, images[] }
+    marketingMessagesByLang: { type: Schema.Types.Mixed, default: {} },
+    // Danh sách Page áp dụng (rỗng = tất cả Page đã chọn)
+    marketingPageIds: { type: [String], default: [] },
+    marketingTotalSent: { type: Number, default: 0 },
+    // Số tin tối đa gửi cho 1 khách trong 24h (chống spam) — 0 = không giới hạn
+    marketingDailyCap: { type: Number, default: 0 },
+  },
+  { timestamps: true }
+);
+ChatbotConfigSchema.index({ ownerKey: 1, pageId: 1 }, { unique: true });
+
+/* ------------------------------------------------------------------ *
+ *  chatbot_marketing_log — trạng thái gửi tiếp thị cho từng hội thoại
+ *
+ *  Tương đương `inboxState.marketing.sentLog` của extension:
+ *    lastSentAt  — mốc lần gửi cuối (để so với marketingIntervalMs)
+ *    usedIndexes — index câu đã dùng (để không lặp lại câu)
+ * ------------------------------------------------------------------ */
+const ChatbotMarketingLogSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    conversationId: { type: String, required: true },
+    pageId: { type: String, default: "" },
+    customerName: { type: String, default: "" },
+    language: { type: String, default: "vi" },
+    lastSentAt: { type: Date, default: null },
+    usedIndexes: { type: [Number], default: [] },
+    sentCount: { type: Number, default: 0 },
+    // Đếm số tin đã gửi trong 24h gần nhất (chống spam)
+    recentSends: { type: Array, default: [] }, // [timestamp]
+  },
+  { timestamps: true }
+);
+ChatbotMarketingLogSchema.index(
+  { ownerKey: 1, conversationId: 1 },
+  { unique: true }
+);
+
+/* ------------------------------------------------------------------ *
+ *  chatbot_processed — msgId đã xử lý qua pipeline auto-reply
+ *
+ *  Chống gọi LLM lặp lại cho cùng 1 tin nhắn (thay cho Set in-memory
+ *  của extension). Bền vững qua restart server.
+ * ------------------------------------------------------------------ */
+const ChatbotProcessedSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    msgId: { type: String, required: true },
+    conversationId: { type: String, default: "" },
+    pageId: { type: String, default: "" },
+    // ok | skip | error — lưu để debug vì sao tin nhắn không được trả lời
+    result: { type: String, default: "" },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { timestamps: true }
+);
+ChatbotProcessedSchema.index({ ownerKey: 1, msgId: 1 }, { unique: true });
+
+/* ------------------------------------------------------------------ *
+ *  chatbot_runs — nhật ký mọi lần chạy (auto-reply + tiếp thị)
+ * ------------------------------------------------------------------ */
+const ChatbotRunSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    type: { type: String, default: "" }, // auto_reply | marketing
+    conversationId: { type: String, default: "" },
+    pageId: { type: String, default: "" },
+    customerName: { type: String, default: "" },
+    status: { type: String, default: "" }, // sent | skipped | error
+    reason: { type: String, default: "" },
+    content: { type: String, default: "" },
+    language: { type: String, default: "" },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { timestamps: true }
+);
+ChatbotRunSchema.index({ ownerKey: 1, type: 1, createdAt: -1 });
+
 export const User =
   mongoose.models.User || mongoose.model("User", UserSchema);
 export const CareCampEmployee =
@@ -537,3 +666,15 @@ export const AdGroup =
 export const AdAccountProfile =
   mongoose.models.AdAccountProfile ||
   mongoose.model("AdAccountProfile", AdAccountProfileSchema);
+export const ChatbotConfig =
+  mongoose.models.ChatbotConfig ||
+  mongoose.model("ChatbotConfig", ChatbotConfigSchema);
+export const ChatbotMarketingLog =
+  mongoose.models.ChatbotMarketingLog ||
+  mongoose.model("ChatbotMarketingLog", ChatbotMarketingLogSchema);
+export const ChatbotProcessed =
+  mongoose.models.ChatbotProcessed ||
+  mongoose.model("ChatbotProcessed", ChatbotProcessedSchema);
+export const ChatbotRun =
+  mongoose.models.ChatbotRun ||
+  mongoose.model("ChatbotRun", ChatbotRunSchema);

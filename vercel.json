@@ -5,10 +5,17 @@
     {
       "path": "/api/care-camp/check",
       "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/chatbot/marketing",
+      "schedule": "*/5 * * * *"
     }
   ],
   "functions": {
     "src/app/api/care-camp/check/route.js": {
+      "maxDuration": 300
+    },
+    "src/app/api/chatbot/marketing/route.js": {
       "maxDuration": 300
     }
   }

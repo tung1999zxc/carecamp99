@@ -3,12 +3,14 @@ import { readJson } from "@/lib/json";
 
 import { useCallback, useEffect, useState } from "react";
 import InboxMerged from "@/components/pages/InboxMerged";
+import { AutoReplyPanel, MarketingPanel } from "@/components/pages/ChatbotPanels";
 
 export default function ChatbotPage() {
   const [tab, setTab] = useState("inbox");
   const [tele, setTele] = useState({ botToken: "", chatId: "" });
   const [logs, setLogs] = useState([]);
   const [msg, setMsg] = useState(null);
+  const [pages, setPages] = useState([]);
 
   const loadTele = useCallback(async () => {
     const res = await fetch("/api/care-camp/telegram", { cache: "no-store" });
@@ -23,10 +25,24 @@ export default function ChatbotPage() {
     if (data.ok !== false) setLogs(data.data || []);
   }, []);
 
+  /** Danh sách Page đã chọn — dùng cho bộ lọc Page trong các panel. */
+  const loadPages = useCallback(async () => {
+    try {
+      const res = await fetch("/api/care-camp/inbox?mode=selected", {
+        cache: "no-store",
+      });
+      const data = await readJson(res);
+      if (data.ok) setPages(data.pages || []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   useEffect(() => {
     loadTele();
     loadLogs();
-  }, [loadTele, loadLogs]);
+    loadPages();
+  }, [loadTele, loadLogs, loadPages]);
 
   async function saveTele() {
     const res = await fetch("/api/care-camp/telegram", {
@@ -47,7 +63,6 @@ export default function ChatbotPage() {
     const res = await fetch("/api/care-camp/telegram", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "test" }),
     });
     const data = await readJson(res);
     setMsg(
@@ -61,15 +76,30 @@ export default function ChatbotPage() {
     <div>
       <h1 className="page-title">💬 Chat Bot</h1>
 
-      {/* <div className="tabs">
-        <div className={`tab ${tab === "inbox" ? "active" : ""}`} onClick={() => setTab("inbox")}>
+      <div className="tabs">
+        <div
+          className={`tab ${tab === "inbox" ? "active" : ""}`}
+          onClick={() => setTab("inbox")}
+        >
           💬 Hộp Thư Các Page
         </div>
-    
-      </div> */}
+        <div
+          className={`tab ${tab === "auto" ? "active" : ""}`}
+          onClick={() => setTab("auto")}
+        >
+          🤖 Trả lời tự động
+        </div>
+        <div
+          className={`tab ${tab === "marketing" ? "active" : ""}`}
+          onClick={() => setTab("marketing")}
+        >
+          📣 Tiếp thị lại (2 tiếng)
+        </div>
+      </div>
 
       {tab === "inbox" && <InboxMerged />}
-      
+      {tab === "auto" && <AutoReplyPanel pages={pages} />}
+      {tab === "marketing" && <MarketingPanel pages={pages} />}
     </div>
   );
 }

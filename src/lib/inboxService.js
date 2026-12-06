@@ -833,6 +833,193 @@ export async function sendReply({
 }
 
 /* ================================================================== *
+ *  GỬI TIN NHẮN QUA PAGE TOKEN (dùng chung cho auto-reply + tiếp thị)
+ *
+ *  Khác `sendReply()`: hàm này KHÔNG cần `userToken` của request → dùng
+ *  được từ webhook (auto-reply) và từ cron (tiếp thị lại).
+ * ================================================================== */
+
+/**
+ * Gửi 1 tin nhắn (text + ảnh) cho khách qua Page Access Token.
+ *
+ * ⚠️ Tự động chặn khách đã opt-out — bắt buộc theo chính sách Meta.
+ *
+ * @param {object} opt
+ * @param {string} opt.ownerKey
+ * @param {string} opt.conversationId
+ * @param {string} opt.text
+ * @param {string[]} [opt.images]  danh sách URL ảnh (gửi song song)
+ * @param {string} [opt.messagingType]  RESPONSE (mặc định) | MESSAGE_TAG
+ * @param {string} [opt.tag]  message tag (khi messagingType = MESSAGE_TAG)
+ * @param {boolean} [opt.saveToDb=true]  lưu tin đã gửi vào hội thoại
+ * @returns {Promise<{ok:boolean, messageId?:string, error?:string}>}
+ */
+export async function sendViaPageToken({
+  ownerKey,
+  conversationId,
+  text = "",
+  images = [],
+  messagingType = "RESPONSE",
+  tag = "",
+  saveToDb = true,
+}) {
+  await connectDB();
+
+  const conv = await InboxConversation.findOne({
+    ownerKey,
+    conversationId: String(conversationId),
+  }).lean();
+  if (!conv) return { ok: false, error: "Không tìm thấy hội thoại" };
+
+  // ⚠️ Chặn khách đã opt-out (bắt buộc — Meta sẽ hạn chế app nếu gửi tiếp).
+  if (conv.optedIn === false) {
+    return {
+      ok: false,
+      error:
+        "Khách đã từ chối nhận tin (opt-out) — không được gửi tiếp.",
+      optedOut: true,
+    };
+  }
+
+  const pageRow = await InboxPage.findOne({
+    ownerKey,
+    pageId: String(conv.pageId),
+  }).lean();
+
+  const pageToken = await resolvePageToken(
+    conv.pageId,
+    "",
+    pageRow?.manualToken ? pageRow?.pageToken || "" : "",
+    pageRow?.pageToken || ""
+  );
+  if (!pageToken) return { ok: false, error: "Chưa có Page Access Token để gửi tin" };
+
+  const recipientId = resolveRecipientId(conv);
+  if (!recipientId) return { ok: false, error: "Không xác định được người nhận (PSID)" };
+
+  const imgList = (images || []).filter((x) => typeof x === "string" && x.trim());
+  const cleanText = String(text || "").trim();
+  if (!cleanText && imgList.length === 0) {
+    return { ok: false, error: "Nội dung rỗng" };
+  }
+
+  const pageId = String(conv.pageId);
+  let lastMsgId = "";
+
+  try {
+    // 1. Gửi ảnh (song song — giống extension)
+    if (imgList.length > 0) {
+      const results = await Promise.all(
+        imgList.map(async (image) => {
+          try {
+            const body = new URLSearchParams({
+              recipient: JSON.stringify({ id: recipientId }),
+              messaging_type: messagingType,
+              message: JSON.stringify({
+                attachment: {
+                  type: "image",
+                  payload: { url: image, is_reusable: true },
+                },
+              }),
+              access_token: pageToken,
+            });
+            if (tag) body.set("tag", tag);
+            const res = await fetch(
+              `${INBOX_GRAPH_BASE}/${pageId}/messages`,
+              {
+                method: "POST",
+                headers: {
+                  ...baseHeaders(buildCookieHeader(await resolveFbCookies("", pageToken))),
+                  "Content-Type": "application/x-www-form-urlencoded",
+                },
+                body: body.toString(),
+                cache: "no-store",
+              }
+            );
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data?.error) {
+              console.warn(
+                `[send] Gửi ảnh thất bại:`,
+                data?.error?.message || `HTTP ${res.status}`
+              );
+              return "";
+            }
+            return data.message_id || "";
+          } catch (e) {
+            console.warn("[send] Lỗi gửi ảnh:", e?.message);
+            return "";
+          }
+        })
+      );
+      const valid = results.filter(Boolean);
+      if (valid.length) lastMsgId = valid[valid.length - 1];
+    }
+
+    // 2. Gửi text
+    if (cleanText) {
+      const body = new URLSearchParams({
+        recipient: JSON.stringify({ id: recipientId }),
+        messaging_type: messagingType,
+        message: JSON.stringify({ text: cleanText }),
+        access_token: pageToken,
+      });
+      if (tag) body.set("tag", tag);
+
+      const res = await fetch(
+        `${INBOX_GRAPH_BASE}/${pageId}/messages`,
+        {
+          method: "POST",
+          headers: {
+            ...baseHeaders(buildCookieHeader(await resolveFbCookies("", pageToken))),
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: body.toString(),
+          cache: "no-store",
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.error) {
+        if (!lastMsgId) {
+          const err = new Error(
+            data?.error?.message || `HTTP ${res.status}`
+          );
+          err.metaError = data?.error;
+          throw err;
+        }
+      } else {
+        lastMsgId = data.message_id || lastMsgId;
+      }
+    }
+
+    // 3. Lưu vào hội thoại
+    if (saveToDb && (cleanText || imgList.length)) {
+      const sent = {
+        id: String(lastMsgId || `local-${Date.now()}`),
+        from: pageId,
+        fromName: conv.pageName || "Page",
+        message: cleanText || (imgList.length ? "[Hình ảnh]" : ""),
+        createdTime: new Date().toISOString(),
+        isMine: true,
+      };
+      await InboxConversation.updateOne(
+        { ownerKey, conversationId: String(conversationId) },
+        {
+          $push: { messages: sent },
+          $set: {
+            updatedTime: new Date(),
+            ...(cleanText ? { snippet: cleanText } : {}),
+          },
+        }
+      );
+    }
+
+    return { ok: true, messageId: lastMsgId };
+  } catch (e) {
+    return { ok: false, error: e?.message || "Lỗi gửi tin nhắn" };
+  }
+}
+
+/* ================================================================== *
  *  PHẦN WEBHOOK — nhận tin nhắn PUSH từ Meta
  * ================================================================== */
 
@@ -993,6 +1180,11 @@ export async function ingestWebhookMessage({
           : (Number(existing?.unreadCount) || 0) + 1,
         source: "webhook",
         lastSyncedAt: new Date(),
+        // Mốc tin khách cuối cùng — dùng tính cửa sổ 24h của Meta cho
+        // tiếp thị lại. Tin echo (Page tự gửi) không cập nhật.
+        ...(isEcho
+          ? {}
+          : { lastCustomerMsgAt: new Date(createdTime) }),
       },
       $setOnInsert: {
         ownerKey,
@@ -1910,7 +2102,7 @@ async function handleNonMessageEvent({ owners, pageId, evt, result }) {
  * @returns {Promise<{ok:boolean, processed:number, skipped:number, errors:string[]}>}
  */
 export async function handleWebhookPayload(body) {
-  const result = { ok: true, processed: 0, skipped: 0, errors: [] };
+  const result = { ok: true, processed: 0, skipped: 0, autoReplied: 0, errors: [] };
   const entries = Array.isArray(body?.entry) ? body.entry : [];
 
   for (const entry of entries) {
@@ -1979,6 +2171,28 @@ export async function handleWebhookPayload(body) {
           if (r.ok && !r.duplicated) result.processed += 1;
           else if (r.duplicated) result.skipped += 1;
           else if (r.reason) result.errors.push(`${pageId}: ${r.reason}`);
+
+          // --- Auto-reply AI ---
+          // Chỉ chạy với tin INBOUND (khách nhắn). Tin echo (Page tự gửi từ
+          // thiết bị khác) không được trả lời lại.
+          if (r.ok && !r.duplicated && !isEcho && r.conversationId) {
+            // Dynamic import để tránh vòng import vòng:
+            //   inboxService -> autoReply -> inboxService
+            try {
+              const { dispatchAutoReply } = await import("./autoReply");
+              const ar = await dispatchAutoReply({
+                ownerKey: owner.ownerKey,
+                pageId,
+                conversationId: r.conversationId,
+                msgId: String(message.mid || ""),
+              });
+              if (ar.ok) result.autoReplied += 1;
+            } catch (e) {
+              result.errors.push(
+                `${pageId}/${owner.ownerKey} [auto-reply]: ${e?.message}`
+              );
+            }
+          }
         } catch (e) {
           result.errors.push(`${pageId}/${owner.ownerKey}: ${e?.message}`);
         }
