@@ -39,7 +39,7 @@ function fmtTime(v) {
   });
 }
 
-export default function InboxMerged() {
+export default function InboxMerged({ active = true }) {
   /* ---------------- Page ---------------- */
   const [pages, setPages] = useState([]); // tất cả Page của token
   const [selected, setSelected] = useState([]); // Page đang chọn (lưu DB)
@@ -84,6 +84,12 @@ export default function InboxMerged() {
   const loadingOlderRef = useRef(false);
   // Đếm số tin đến từ webhook (để hiển thị badge "có tin mới")
   const newMsgCountRef = useRef(0);
+  // Giữ bản mới nhất của danh sách hội thoại (để polling đọc không cần state)
+  const conversationsRef = useRef([]);
+  // Mốc thời gian lần sync delta gần nhất (server trả về)
+  const lastSyncRef = useRef("");
+  // Thời điểm updatedTime đã đồng bộ gần nhất cho ô chat đang mở
+  const lastChatSyncRef = useRef({ id: "", at: 0 });
 
   /* ---------------- API helpers ---------------- */
   const apiGet = useCallback(async (qs = "") => {
@@ -138,7 +144,9 @@ export default function InboxMerged() {
       if (!silent) setLoading(true);
       try {
         const data = await apiGet(`?mode=conversations&folder=${folderKey}`);
-        setConversations(data.conversations || []);
+        const list = data.conversations || [];
+        conversationsRef.current = list;
+        setConversations(list);
       } catch (e) {
         if (!silent) setError(e.message);
       } finally {
@@ -150,7 +158,13 @@ export default function InboxMerged() {
 
   useEffect(() => {
     loadSelected().catch(() => {});
-    loadConversations(folder).catch(() => {});
+    loadConversations(folder)
+      .then(() => {
+        // Sau lần tải đầu tiên, đặt mốc delta = thời điểm hiện tại để
+        // lần poll tới chỉ lấy phần thay đổi (không tải lại toàn bộ).
+        lastSyncRef.current = new Date().toISOString();
+      })
+      .catch(() => {});
   }, [loadSelected, loadConversations, folder]);
 
   /* ---------------- Lấy thông tin cấu hình webhook ---------------- */
@@ -167,6 +181,191 @@ export default function InboxMerged() {
     loadWebhookInfo();
   }, [loadWebhookInfo]);
 
+  /* ------------------------------------------------------------------ *
+   *  POLLING KHUNG CHAT — đồng bộ tin nhắn mới vào ô chat đang mở
+   *
+   *  ⚠️ VÌ SAO CẦN?
+   *  SSE dựa trên EventEmitter in-memory (`src/lib/inboxBus.js`) nên trên
+   *  Vercel Serverless mỗi request rơi vào container RIÊNG:
+   *    - Webhook ghi tin vào container A → emit event
+   *    - Client SSE nối vào container B → KHÔNG nhận được event
+   *  => `applyEvent()` không bao giờ chạy => ô chat đứng yên, dù danh sách
+   *     hội thoại bên trái VẪN cập nhật (nhờ polling `loadConversations`).
+   *
+   *  Cách sửa: mỗi vòng polling, so `updatedTime` của hội thoại đang mở với
+   *  giá trị đã lưu. Nếu mới hơn -> gọi lại `?mode=messages` để lấy tin mới
+   *  nhất từ Meta rồi merge vào khung chat.
+   * ------------------------------------------------------------------ */
+  /** Đồng bộ tin mới cho hội thoại đang mở (nếu có). */
+  const syncOpenConversation = useCallback(
+    async (conv) => {
+      if (!conv?.id) return;
+      const ts = new Date(conv.updatedTime || 0).getTime();
+      if (!ts) return;
+
+      // Đã đồng bộ rồi -> không gọi lại
+      const last = lastChatSyncRef.current;
+      if (last.id === conv.id && last.at >= ts) return;
+
+      try {
+        // ⭐ ƯU TIÊN ĐỌC DB — KHÔNG gọi Meta Graph API.
+        //   Bản cũ gọi `?mode=messages` → server gọi Meta mỗi tin mới
+        //   (~3 triệu Meta call/ngày ở 100k user).
+        //   Nay đọc bảng `inbox_messages` (webhook đã ghi sẵn) → 0 Meta call.
+        const dbQs = new URLSearchParams({
+          mode: "conversation",
+          conversationId: conv.id,
+          folder: conv.folder || folder,
+        });
+        const dbData = await apiGet(`?${dbQs.toString()}`);
+        const dbMessages = dbData.conversation?.messages || [];
+
+        let data = {
+          messages: dbMessages,
+          cursor: dbData.conversation?.messageCursor || "",
+          hasMore: dbData.conversation?.hasMoreMessages !== false,
+        };
+
+        // Chưa có tin trong DB (dữ liệu cũ chưa migrate) → gọi Meta 1 lần
+        // để đồng bộ rồi về sau sẽ tự động dùng DB.
+        if (!dbMessages.length) {
+          const qs = new URLSearchParams({
+            mode: "messages",
+            conversationId: conv.id,
+            folder: conv.folder || folder,
+          });
+          data = await apiGet(`?${qs.toString()}`);
+        }
+
+        if (currentIdRef.current !== conv.id) return; // đã đổi hội thoại
+
+        // Đánh dấu đã đồng bộ SAU khi gọi API thành công (để lỗi thì
+        // lượt poll sau sẽ thử lại).
+        lastChatSyncRef.current = { id: conv.id, at: ts };
+
+        const fresh = data.messages || [];
+        if (!fresh.length) return;
+
+        setCurrent((c) => {
+          if (!c || c.id !== conv.id) return c;
+          const map = new Map();
+          for (const m of c.messages || []) map.set(m.id, m);
+          for (const m of fresh) map.set(m.id, m);
+          const merged = [...map.values()].sort(
+            (a, b) => new Date(a.createdTime || 0) - new Date(b.createdTime || 0)
+          );
+          return {
+            ...c,
+            messages: merged,
+            messageCursor: data.cursor || c.messageCursor || "",
+            hasMoreMessages: !!data.hasMore,
+            updatedTime: conv.updatedTime || c.updatedTime,
+          };
+        });
+
+        // Cuộn xuống đáy để thấy tin mới
+        requestAnimationFrame(() => {
+          const el = messagesRef.current;
+          if (el) el.scrollTop = el.scrollHeight;
+        });
+      } catch {
+        /* ignore — lượt poll sau sẽ thử lại */
+      }
+    },
+    [apiGet, folder]
+  );
+
+  /* ------------------------------------------------------------------ *
+   *  POLLING DELTA — chỉ lấy phần THAY ĐỔI
+   *
+   *  ⚠️ VÌ SAO KHÔNG POLL TOÀN BỘ?
+   *  Bản cũ poll `?mode=conversations` mỗi 5s và nhận TOÀN BỘ danh
+   *  sách hội thoại (~80KB) dù không có gì thay đổi:
+   *    - Băng thông: 12 × 80KB × 100.000 user = ~1,4 TB/tháng
+   *    - Vercel invocation: 28,8 triệu/ngày (Hobby chỉ có 100k/ngày)
+   *
+   *  Delta API chỉ trả conversation có `updatedTime > since` (~1-3KB)
+   *  và kèm luôn nội dung tin mới đọc từ DB → KHÔNG cần gọi Meta.
+   * ------------------------------------------------------------------ */
+
+  /**
+   * Gộp danh sách delta vào state + cập nhật ô chat đang mở.
+   */
+  const applyDeltas = useCallback((list) => {
+    if (!list?.length) return;
+
+    setConversations((prev) => {
+      const map = new Map(prev.map((c) => [c.id, c]));
+      for (const d of list) {
+        const old = map.get(d.id);
+        if (old) {
+          // Giữ các field không có trong delta (participants, messageCursor...)
+          map.set(d.id, { ...old, ...d });
+        } else {
+          map.set(d.id, d);
+        }
+      }
+      const next = [...map.values()].sort(
+        (a, b) => new Date(b.updatedTime || 0) - new Date(a.updatedTime || 0)
+      );
+      conversationsRef.current = next;
+      return next;
+    });
+
+    // Nếu hội thoại đang mở có trong delta → nối tin mới vào ô chat.
+    setCurrent((c) => {
+      if (!c) return c;
+      const d = list.find((x) => x.id === c.id);
+      if (!d || !d.messages?.length) return c;
+      const msgs = c.messages || [];
+      const map = new Map(msgs.map((m) => [m.id, m]));
+      let changed = false;
+      for (const m of d.messages) {
+        if (!map.has(m.id)) {
+          map.set(m.id, m);
+          changed = true;
+        }
+      }
+      if (!changed) return c;
+      const merged = [...map.values()].sort(
+        (a, b) => new Date(a.createdTime || 0) - new Date(b.createdTime || 0)
+      );
+      return {
+        ...c,
+        messages: merged,
+        snippet: d.snippet || c.snippet,
+        updatedTime: d.updatedTime || c.updatedTime,
+      };
+    });
+
+    // Cuộn xuống đáy nếu ô chat đang mở có tin mới.
+    const open = list.find((x) => x.id === currentIdRef.current);
+    if (open?.messages?.length) {
+      requestAnimationFrame(() => {
+        const el = messagesRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      });
+    }
+  }, []);
+
+  /**
+   * Gọi Delta API và áp dụng kết quả.
+   */
+  const pollDeltas = useCallback(async () => {
+    const qs = new URLSearchParams({
+      mode: "deltas",
+      folder,
+    });
+    if (lastSyncRef.current) qs.set("since", lastSyncRef.current);
+
+    const data = await apiGet(`?${qs.toString()}`);
+    if (!data?.serverTime) return;
+
+    // Lưu mốc để lần sau chỉ lấy phần mới hơn.
+    lastSyncRef.current = data.serverTime;
+    applyDeltas(data.conversations || []);
+  }, [apiGet, folder, applyDeltas]);
+
   /* ================================================================
    *  REALTIME — nhận tin nhắn mới từ webhook
    *
@@ -174,6 +373,9 @@ export default function InboxMerged() {
    *   1. SSE  — nhận event ngay lập tức (nếu server cùng instance).
    *   2. Polling 5s — dự phòng luôn bật (Vercel serverless nhiều instance
    *      nên SSE có thể không nhận được event; polling đảm bảo không lỡ tin).
+   *  ⚠️ Khi tab đang ẩn (`active === false`) → TẮT cả SSE lẫn polling để
+   *  không đốt băng thông Meta API vô ích. Vẫn giữ component mounted để
+   *  dữ liệu không bị mất khi người dùng quay lại tab.
    * ================================================================ */
   useEffect(() => {
     let es = null;
@@ -188,7 +390,7 @@ export default function InboxMerged() {
         const idx = list.findIndex((c) => c.id === p.conversationId);
         if (idx === -1) {
           // Hội thoại chưa có trong list -> thêm mới (để không bỏ lỡ tin)
-          return [
+          const added = [
             {
               id: p.conversationId,
               folder: "inbox",
@@ -202,6 +404,8 @@ export default function InboxMerged() {
             },
             ...list,
           ];
+          conversationsRef.current = added;
+          return added;
         }
         const next = [...list];
         next[idx] = {
@@ -210,6 +414,7 @@ export default function InboxMerged() {
           updatedTime: p.message?.createdTime || next[idx].updatedTime,
           unreadCount: (Number(next[idx].unreadCount) || 0) + 1,
         };
+        conversationsRef.current = next;
         return next;
       });
 
@@ -225,7 +430,32 @@ export default function InboxMerged() {
           updatedTime: p.message?.createdTime || c.updatedTime,
         };
       });
+
+      // Đánh dấu đã đồng bộ -> polling không cần gọi lại API messages
+      const ts = new Date(p.message?.createdTime || 0).getTime();
+      if (ts) {
+        const last = lastChatSyncRef.current;
+        if (last.id !== p.conversationId || last.at < ts) {
+          lastChatSyncRef.current = { id: p.conversationId, at: ts };
+        }
+      }
+
+      // Cập nhật mốc delta để lần poll tới không tải lại tin vừa nhận.
+      const evtTs = new Date(p.message?.createdTime || 0).getTime();
+      if (evtTs && (!lastSyncRef.current || evtTs > new Date(lastSyncRef.current).getTime())) {
+        lastSyncRef.current = new Date(evtTs).toISOString();
+      }
     };
+
+    // ---- Tab đang ẩn: không mở kết nối nào ----
+    // (Component vẫn mounted để dữ liệu không bị mất khi quay lại tab)
+    if (!active) {
+      return () => {
+        closed = true;
+        if (timer) clearInterval(timer);
+        if (es) es.close();
+      };
+    }
 
     // ---- 1. SSE ----
     try {
@@ -248,12 +478,22 @@ export default function InboxMerged() {
       /* SSE không khả dụng -> dùng polling */
     }
 
-    // ---- 2. Polling dự phòng ----
-    const POLL_MS = 5000;
+    // ---- 2. Polling DELTA (dự phòng cho SSE) ----
+    // ⚠️ ĐÃ TỐI ƯU CHO 100.000 USER:
+    //   Bản cũ: poll `?mode=conversations` mỗi 5s → trả TOÀN BỘ danh sách
+    //   (~80KB) dù không có gì thay đổi.
+    //     - Băng thông: 12 × 80KB × 100k user = ~1,4 TB/tháng
+    //     - Vercel invocation: 28,8 triệu/ngày (vượt quota Hobby)
+    //
+    //   Bản mới: poll `?mode=deltas&since=<ts>` — chỉ trả phần THAY ĐỔI,
+    //   kèm luôn nội dung tin mới đọc từ DB (KHÔNG gọi Meta Graph API).
+    //     - Payload: ~1-3KB thay vì ~80KB  (−97%)
+    //     - Meta call phía client: 3 triệu/ngày → 0
+    const POLL_MS = 30000;
     timer = setInterval(() => {
       // Chỉ poll khi tab đang hiển thị (tiết kiệm tài nguyên).
       if (typeof document !== "undefined" && document.hidden) return;
-      loadConversations(folder, true).catch(() => {});
+      pollDeltas().catch(() => {});
     }, POLL_MS);
 
     return () => {
@@ -261,7 +501,7 @@ export default function InboxMerged() {
       if (timer) clearInterval(timer);
       if (es) es.close();
     };
-  }, [loadConversations, folder]);
+  }, [pollDeltas, active]);
 
   /* ---------------- Lọc hiển thị ---------------- */
   const visiblePages = useMemo(() => {
@@ -528,6 +768,12 @@ export default function InboxMerged() {
     currentIdRef.current = conv.id;
     setMsgCursor("");
     setHasMore(true);
+    // Reset mốc đồng bộ để lượt poll kế tiếp so sánh được với updatedTime
+    // mới nhất của hội thoại vừa mở (loadMessages đã lấy tin rồi).
+    lastChatSyncRef.current = {
+      id: conv.id,
+      at: new Date(conv.updatedTime || 0).getTime() || 0,
+    };
     // Tải 10 tin nhắn mới nhất (lazy-load)
     loadMessages(conv, "", false);
   }

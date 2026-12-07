@@ -1,7 +1,7 @@
 "use client";
 
 import { readJson } from "@/lib/json";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /* ------------------------------------------------------------------ *
  *  Ngôn ngữ hỗ trợ (khớp src/lib/languageDetect.js)
@@ -19,7 +19,7 @@ const LANGS = [
 /* ------------------------------------------------------------------ *
  *  Tab 🤖 Auto-reply
  * ------------------------------------------------------------------ */
-export function AutoReplyPanel({ pages }) {
+export function AutoReplyPanel({ pages, active = true }) {
   const [pageId, setPageId] = useState("");
   const [cfg, setCfg] = useState(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
@@ -30,6 +30,10 @@ export function AutoReplyPanel({ pages }) {
   const [disabledList, setDisabledList] = useState([]);
   const [runs, setRuns] = useState([]);
   const [busyConv, setBusyConv] = useState("");
+
+  // Đánh dấu đã tải lần đầu → quay lại tab KHÔNG gọi lại API.
+  // Lưu pageId đã tải để đổi Page vẫn reload đúng.
+  const loadedPageRef = useRef(null);
 
   const load = useCallback(async (pid) => {
     setLoading(true);
@@ -64,12 +68,19 @@ export function AutoReplyPanel({ pages }) {
   }, []);
 
   useEffect(() => {
+    // Chỉ tải lần đầu khi panel được mở. Quay lại tab sau đó KHÔNG gọi
+    // lại API — dữ liệu đã nằm trong state.
+    // Đổi Page thì vẫn reload (cần cấu hình của Page mới).
+    if (!active) return;
+    if (loadedPageRef.current === pageId) return;
+    loadedPageRef.current = pageId;
     load(pageId).catch(() => {});
-  }, [pageId, load]);
+  }, [pageId, load, active]);
 
   useEffect(() => {
+    if (!active) return;
     loadDisabled().catch(() => {});
-  }, [loadDisabled]);
+  }, [loadDisabled, active]);
 
   async function save(patch) {
     setSaving(true);
@@ -431,7 +442,7 @@ export function AutoReplyPanel({ pages }) {
 /* ------------------------------------------------------------------ *
  *  Tab 📣 Tiếp thị lại
  * ------------------------------------------------------------------ */
-export function MarketingPanel({ pages }) {
+export function MarketingPanel({ pages, active = true }) {
   const [cfg, setCfg] = useState(null);
   const [defaults, setDefaults] = useState({});
   const [lang, setLang] = useState("vi");
@@ -442,6 +453,9 @@ export function MarketingPanel({ pages }) {
   const [runResult, setRunResult] = useState(null);
   const [runs, setRuns] = useState([]);
   const [bulkMsgIdx, setBulkMsgIdx] = useState("");
+
+  // Đánh dấu đã tải → quay lại tab KHÔNG gọi lại API.
+  const loadedRef = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -472,9 +486,13 @@ export function MarketingPanel({ pages }) {
   }, []);
 
   useEffect(() => {
+    // Chỉ tải lần đầu khi panel được mở — quay lại tab không gọi lại API.
+    if (!active) return;
+    if (loadedRef.current) return;
+    loadedRef.current = true;
     load().catch(() => {});
     loadRuns().catch(() => {});
-  }, [load, loadRuns]);
+  }, [load, loadRuns, active]);
 
   // Danh sách câu đang edit (theo ngôn ngữ) — lấy từ config đã lưu,
   // fallback về bộ mặc định khi chưa cấu hình.

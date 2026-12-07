@@ -80,10 +80,17 @@ export async function getCurrentUser() {
   if (!token) return null;
   const session = verifySession(token);
   if (!session) return null;
-  await connectDB();
-  const user = await User.findById(session.id);
-  if (!user || !user.active) return null;
-  return user;
+  try {
+    await connectDB();
+    const user = await User.findById(session.id);
+    if (!user || !user.active) return null;
+    return user;
+  } catch (e) {
+    // Lỗi DB (mạng chập chờn, Atlas quá tải) không nên làm sập cả trang —
+    // coi như chưa đăng nhập thay vì ném lỗi 500.
+    console.error(`[auth] getCurrentUser lỗi: ${e?.message || e}`);
+    return null;
+  }
 }
 
 /** Lấy user hiện tại từ request (route handler) */

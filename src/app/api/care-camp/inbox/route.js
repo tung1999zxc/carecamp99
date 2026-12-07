@@ -114,8 +114,7 @@ async function __GET(req) {
       tag: url.searchParams.get("tag") || "",
       folder: url.searchParams.get("folder") || "",
     });
-    return NextResponse.json({ ok: true, conversations });
-  } catch (e) {
+    return NextResponse.json({ ok: true, conversations });  } catch (e) {
     return NextResponse.json({ error: e?.message || "Lỗi tải hộp thư" }, { status: 400 });
   }
 }

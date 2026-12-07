@@ -53,7 +53,9 @@ async function __POST(req) {
     (!cronSecret && isVercelCron);
 
   if (isCron && !body.ownerKey) {
-    const result = await runMarketingForAllOwners();
+    const result = await runMarketingForAllOwners({
+      limit: Number(body.limit) || 500,
+    });
     return NextResponse.json(result);
   }
 
@@ -76,6 +78,8 @@ async function __POST(req) {
         ? null
         : Number(body.specificIndex),
     limit: Number(body.limit) || 100,
+    // Chạy tay → quét TẤT CẢ hội thoại ứng viên (không dùng due-index).
+    dueOnly: false,
   });
 
   return NextResponse.json({ ok: true, ...stat });

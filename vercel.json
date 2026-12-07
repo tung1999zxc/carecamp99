@@ -9,6 +9,10 @@
     {
       "path": "/api/chatbot/marketing",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/chatbot/worker",
+      "schedule": "* * * * *"
     }
   ],
   "functions": {
@@ -16,6 +20,9 @@
       "maxDuration": 300
     },
     "src/app/api/chatbot/marketing/route.js": {
+      "maxDuration": 300
+    },
+    "src/app/api/chatbot/worker/route.js": {
       "maxDuration": 300
     }
   }

@@ -253,6 +253,16 @@ const InboxConversationSchema = new Schema(
     orderDetected: { type: Boolean, default: false },
     orderAddress: { type: String, default: "" },
     orderAmount: { type: String, default: "" },
+    // --- Mốc "đến hạn" cho cron (thay vì quét toàn bộ user) ---
+    // Mốc gửi tiếp thị tới hạn cho hội thoại này. Cron query đúng index
+    // này → ở 100k user, chi phí = số hội thoại THỰC SỰ cần gửi.
+    nextMarketingAt: { type: Date, default: null },
+    // Số tin đã gửi tiếp thị trong cửa sổ 24h (đếm nhanh, không cần đọc log)
+    marketingSent24h: { type: Number, default: 0 },
+    marketingSentDay: { type: String, default: "" }, // YYYY-MM-DD
+    // Số tin trong mảng `messages` đã đồng bộ sang bảng inbox_messages
+    // (dùng cho migrate 1 lần, không bắt buộc)
+    messagesMigrated: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
@@ -261,6 +271,11 @@ InboxConversationSchema.index(
   { unique: true }
 );
 InboxConversationSchema.index({ ownerKey: 1, updatedTime: -1 });
+// ⭐ Index due-date cho cron tiếp thị (chỉ query đúng cái đến hạn).
+//   Dùng cặp (ownerKey, nextMarketingAt) vì query luôn lọc theo owner
+//   TRƯỚC khi lọc theo mốc đến hạn (equality + range → index tối ưu).
+InboxConversationSchema.index({ nextMarketingAt: 1 });
+InboxConversationSchema.index({ ownerKey: 1, nextMarketingAt: 1 });
 
 /* ------------------------------------------------------------------ *
  *  inbox_conversation_map — cache ánh xạ Page + PSID -> conversationId
@@ -297,6 +312,11 @@ const WebhookEventSchema = new Schema(
 );
 WebhookEventSchema.index({ eventId: 1 }, { unique: true });
 WebhookEventSchema.index({ createdAt: -1 });
+// TTL: log webhook tự xoá sau 30 ngày (giữ đủ để audit, không phình DB).
+WebhookEventSchema.index(
+  { createdAt: 1 },
+  { expireAfterSeconds: 60 * 60 * 24 * 30 }
+);
 
 /* ------------------------------------------------------------------ *
  *  inbox_message_status — trạng thái tin nhắn đã gửi: đã giao / đã đọc
@@ -588,6 +608,11 @@ const ChatbotProcessedSchema = new Schema(
   { timestamps: true }
 );
 ChatbotProcessedSchema.index({ ownerKey: 1, msgId: 1 }, { unique: true });
+// TTL: dấu "đã xử lý" chỉ cần giữ 30 ngày (sau đó tin cũ không còn gọi lại).
+ChatbotProcessedSchema.index(
+  { createdAt: 1 },
+  { expireAfterSeconds: 60 * 60 * 24 * 30 }
+);
 
 /* ------------------------------------------------------------------ *
  *  chatbot_runs — nhật ký mọi lần chạy (auto-reply + tiếp thị)
@@ -608,6 +633,145 @@ const ChatbotRunSchema = new Schema(
   { timestamps: true }
 );
 ChatbotRunSchema.index({ ownerKey: 1, type: 1, createdAt: -1 });
+// TTL: nhật ký chạy tự xoá sau 90 ngày.
+ChatbotRunSchema.index(
+  { createdAt: 1 },
+  { expireAfterSeconds: 60 * 60 * 24 * 90 }
+);
+
+/* ================================================================== *
+ *  PHẦN MỞ RỘNG CHO QUY MÔ 100.000 NGƯỜI DÙNG
+ *
+ *  Các bảng dưới đây giải quyết 3 vấn đề kiến trúc:
+ *
+ *  1. `InboxMessage` — tách tin nhắn ra khỏi document hội thoại.
+ *     Trước: mảng `messages` nhúng trong `inbox_conversations` tối đa 800
+ *     tin (~160KB/doc) → `$push` phải ghi lại toàn bộ document (write
+ *     amplification) và list conversation phải đọc doc nặng.
+ *     Sau: 1 doc/tin, index gọn, phân trang sạch, TTL tự dọn.
+ *
+ *  2. `ChatbotJob` — hàng đợi bền vững cho webhook fast-path.
+ *     Webhook ghi DB + enqueue job rồi trả 200 ngay cho Meta (trong <1s),
+ *     worker xử lý LLM/gửi tin sau → không còn timeout + retry nhân đôi.
+ *
+ *  3. Due-index (`nextMarketingAt`, `nextScanAt`) — cron chỉ quét cái
+ *     ĐẾN HẠN thay vì quét toàn bộ user.
+ * ================================================================== */
+
+/* ------------------------------------------------------------------ *
+ *  inbox_messages — tin nhắn tách riêng (thay cho mảng nhúng)
+ *
+ *  1 doc = 1 tin nhắn. Giữ `messages` trong InboxConversation để tương
+ *  thích ngược (đọc fallback), nhưng nguồn sự thật mới là bảng này.
+ * ------------------------------------------------------------------ */
+const InboxMessageSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    conversationId: { type: String, required: true },
+    pageId: { type: String, default: "" },
+    // mid của Meta — khóa chống ghi trùng
+    messageId: { type: String, required: true },
+    from: { type: String, default: "" },
+    fromName: { type: String, default: "" },
+    message: { type: String, default: "" },
+    createdTime: { type: Date, default: Date.now },
+    isMine: { type: Boolean, default: false },
+    // Loại tin: customer | echo | page
+    direction: { type: String, default: "customer" },
+    // Tin nhắn có đính kèm ảnh (dùng cho OCR)
+    hasAttachment: { type: Boolean, default: false },
+    attachments: { type: Array, default: [] },
+    // Tin đã xử lý qua pipeline auto-reply (tránh gọi LLM lặp)
+    processedAt: { type: Date, default: null },
+  },
+  { timestamps: true }
+);
+// Chống ghi trùng cùng 1 mid.
+InboxMessageSchema.index(
+  { ownerKey: 1, messageId: 1 },
+  { unique: true }
+);
+// Truy vấn chính: tin của 1 hội thoại, mới nhất trước.
+InboxMessageSchema.index({ ownerKey: 1, conversationId: 1, createdTime: -1 });
+// Tìm tin chưa xử lý (worker auto-reply).
+InboxMessageSchema.index({ processedAt: 1, createdTime: 1 });
+// TTL: tin nhắn tự xoá sau 180 ngày (giữ 6 tháng lịch sử chat).
+InboxMessageSchema.index(
+  { createdAt: 1 },
+  { expireAfterSeconds: 60 * 60 * 24 * 180 }
+);
+
+/* ------------------------------------------------------------------ *
+ *  chatbot_jobs — hàng đợi bền vững (webhook fast-path)
+ *
+ *  Webhook Meta có timeout ~20s. Nếu ta làm LLM + gửi tin đồng bộ thì
+ *  khi nhiều tin đến cùng lúc sẽ timeout → Meta retry → chạy lại →
+ *  tốn gấp đôi LLM + gửi trùng.
+ *
+ *  Giải pháp: webhook chỉ ghi DB + enqueue (fast, <500ms), worker chạy
+ *  nền xử lý job sau.
+ * ------------------------------------------------------------------ */
+const ChatbotJobSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    type: { type: String, default: "auto_reply" }, // auto_reply | marketing
+    pageId: { type: String, default: "" },
+    conversationId: { type: String, default: "" },
+    msgId: { type: String, default: "" },
+    payload: { type: Schema.Types.Mixed, default: {} },
+    // queued | running | done | failed
+    status: { type: String, default: "queued" },
+    attempts: { type: Number, default: 0 },
+    // Số lần thử lại tối đa (tránh kẹt job hỏng vĩnh viễn)
+    maxAttempts: { type: Number, default: 3 },
+    runAt: { type: Date, default: Date.now }, // thời điểm được xử lý
+    lastError: { type: String, default: "" },
+    startedAt: { type: Date, default: null },
+    finishedAt: { type: Date, default: null },
+  },
+  { timestamps: true }
+);
+// Worker lấy job đến hạn.
+ChatbotJobSchema.index({ status: 1, runAt: 1 });
+// Chống enqueue trùng cùng 1 tin.
+ChatbotJobSchema.index(
+  { ownerKey: 1, type: 1, msgId: 1 },
+  { unique: true, partialFilterExpression: { msgId: { $type: "string" }, status: { $in: ["queued", "running"] } } }
+);
+// TTL: job xong xoá sau 3 ngày.
+ChatbotJobSchema.index(
+  { createdAt: 1 },
+  { expireAfterSeconds: 60 * 60 * 24 * 3 }
+);
+
+/* ------------------------------------------------------------------ *
+ *  chatbot_schedules — mốc "đến hạn" cho cron (thay vì quét toàn bộ)
+ *
+ *  Mỗi owner có 1 bản ghi cho mỗi loại việc:
+ *    - type "marketing": mốc gửi tiếp thị tới hạn
+ *    - type "scan":      mốc quét chỉ số Ads tới hạn
+ *
+ *  Cron query `{ type, nextRunAt: { $lte: now } }` → chỉ trả về đúng
+ *  những việc cần làm. Ở 100k user, chi phí = số việc thực sự phát
+ *  sinh, KHÔNG phải số user.
+ * ------------------------------------------------------------------ */
+const ChatbotScheduleSchema = new Schema(
+  {
+    ownerKey: { type: String, required: true },
+    type: { type: String, default: "marketing" }, // marketing | scan
+    nextRunAt: { type: Date, default: Date.now },
+    // Số lần chạy gần nhất (debug)
+    lastRunAt: { type: Date, default: null },
+    lastResult: { type: Schema.Types.Mixed, default: {} },
+    // Khoá phân tán để không chạy trùng khi cron overlap
+    lockUntil: { type: Date, default: null },
+  },
+  { timestamps: true }
+);
+ChatbotScheduleSchema.index({ ownerKey: 1, type: 1 }, { unique: true });
+// Index chính cho cron.
+ChatbotScheduleSchema.index({ type: 1, nextRunAt: 1 });
+
 
 export const User =
   mongoose.models.User || mongoose.model("User", UserSchema);
@@ -678,3 +842,12 @@ export const ChatbotProcessed =
 export const ChatbotRun =
   mongoose.models.ChatbotRun ||
   mongoose.model("ChatbotRun", ChatbotRunSchema);
+export const InboxMessage =
+  mongoose.models.InboxMessage ||
+  mongoose.model("InboxMessage", InboxMessageSchema);
+export const ChatbotJob =
+  mongoose.models.ChatbotJob ||
+  mongoose.model("ChatbotJob", ChatbotJobSchema);
+export const ChatbotSchedule =
+  mongoose.models.ChatbotSchedule ||
+  mongoose.model("ChatbotSchedule", ChatbotScheduleSchema);

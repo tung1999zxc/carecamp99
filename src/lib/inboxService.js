@@ -12,6 +12,7 @@ import {
   InboxConversationInsight,
   InboxConversationMap,
   InboxLabel,
+  InboxMessage,
   InboxMessageReaction,
   InboxMessageStatus,
   InboxPage,
@@ -84,26 +85,99 @@ function cacheSet(cache, key, data) {
  *  Helpers Graph API
  * ------------------------------------------------------------------ */
 
+/**
+ * Rate limit Graph API theo Page Access Token.
+ *
+ * Meta giới hạn theo token, không theo app. Ở quy mô lớn, 1 Page có
+ * thể bị gọi từ nhiều nơi cùng lúc (cron marketing + auto-reply + UI).
+ * Token bucket trong Redis giữ cho mọi instance dùng chung 1 hạn mức.
+ *
+ * Số lần gọi mỗi 60 giây (có thể chỉnh qua env).
+ */
+const GRAPH_RATE_LIMIT = Number(
+  process.env.META_GRAPH_RATE_LIMIT_PER_MIN || 60
+);
+
+/**
+ * Khoá chống gọi trùng cùng endpoint trong 1 giây (cache stampede).
+ * Quan trọng khi 100 tab cùng mở 1 hội thoại → 100 request giống nhau.
+ */
+const graphInflight = new Map();
+
 export async function graphGet(path, token, params = {}) {
-  const url = new URL(`${INBOX_GRAPH_BASE}/${String(path).replace(/^\//, "")}`);
-  Object.entries(params).forEach(([k, v]) => {
-    if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
-  });
-  url.searchParams.set("access_token", token);
-  const res = await fetch(url.toString(), {
-    headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
-    cache: "no-store",
-  });
-  const data = await res.json().catch(() => ({}));
-  if (data?.error) {
-    const err = new Error(data.error.message || "Lỗi Meta API");
-    err.metaError = data.error;
-    throw err;
+  // 1. Chống vượt rate limit Meta (dùng Redis nếu có).
+  try {
+    const { rateLimit } = await import("./redis");
+    const rl = await rateLimit(
+      `graph:${String(token).slice(-16)}`,
+      GRAPH_RATE_LIMIT,
+      60
+    );
+    if (!rl.allowed) {
+      const err = new Error(
+        "Vượt giới hạn gọi Meta API — thử lại sau ít phút."
+      );
+      err.metaRateLimited = true;
+      throw err;
+    }
+  } catch (e) {
+    // Không chặn nếu chính rateLimit lỗi (fail-safe).
+    if (e?.metaRateLimited) throw e;
   }
-  return data;
+
+  // 2. Gộp request trùng trong 1 giây (100 tab → 1 request Meta).
+  const inflightKey = `get:${String(path)}:${JSON.stringify(params || {})}`;
+  if (graphInflight.has(inflightKey)) {
+    return graphInflight.get(inflightKey);
+  }
+
+  const p = (async () => {
+    const url = new URL(`${INBOX_GRAPH_BASE}/${String(path).replace(/^\//, "")}`);
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
+    });
+    url.searchParams.set("access_token", token);
+    const res = await fetch(url.toString(), {
+      headers: baseHeaders(buildCookieHeader(await resolveFbCookies("", token))),
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data?.error) {
+      const err = new Error(data.error.message || "Lỗi Meta API");
+      err.metaError = data.error;
+      throw err;
+    }
+    return data;
+  })();
+
+  graphInflight.set(inflightKey, p);
+  try {
+    return await p;
+  } finally {
+    graphInflight.delete(inflightKey);
+  }
 }
 
 export async function graphPost(path, token, body) {
+  // Rate limit giống GET (Meta giới hạn chung theo token).
+  try {
+    const { rateLimit } = await import("./redis");
+    const rl = await rateLimit(
+      `graph:${String(token).slice(-16)}`,
+      GRAPH_RATE_LIMIT,
+      60
+    );
+    if (!rl.allowed) {
+      const err = new Error(
+        "Vượt giới hạn gọi Meta API — thử lại sau ít phút."
+      );
+      err.metaRateLimited = true;
+      throw err;
+    }
+  } catch (e) {
+    if (e?.metaRateLimited) throw e;
+  }
+
   const url = new URL(`${INBOX_GRAPH_BASE}/${String(path).replace(/^\//, "")}`);
   const params = new URLSearchParams({ ...body, access_token: token });
   const res = await fetch(url.toString(), {
@@ -191,16 +265,37 @@ export async function resolvePageToken(
   if (!pageId) return "";
 
   const key = String(pageId);
+
+  // 1. Cache RAM (nhanh nhất, dùng trong cùng instance).
   const hit = cacheGet(g.__inboxPageTokenCache, key, PAGE_TOKEN_TTL_MS);
   if (hit) return hit;
 
-  // Lấy token từ me/accounts (có sẵn access_token cho từng Page)
+  // 2. Cache Redis (dùng chung giữa các instance — quan trọng khi
+  //    deploy nhiều container: tránh mỗi instance gọi `me/accounts`).
+  try {
+    const { cacheGet: rget, cacheSet: rset } = await import("./redis");
+    const cachedToken = await rget(`inbox:pat:${key}`);
+    if (cachedToken) {
+      cacheSet(g.__inboxPageTokenCache, key, cachedToken);
+      return cachedToken;
+    }
+  } catch {
+    /* ignore */
+  }
+
+  // 3. Lấy token từ me/accounts (có sẵn access_token cho từng Page)
   if (userToken) {
     try {
       const pages = await listUserPages(userToken);
       const found = pages.find((p) => String(p.id) === String(pageId));
       if (found?._accessToken) {
         cacheSet(g.__inboxPageTokenCache, key, found._accessToken);
+        try {
+          const { cacheSet: rset } = await import("./redis");
+          await rset(`inbox:pat:${key}`, found._accessToken, PAGE_TOKEN_TTL_MS / 1000);
+        } catch {
+          /* ignore */
+        }
         return found._accessToken;
       }
     } catch (e) {
@@ -419,9 +514,17 @@ export async function listConversations(
   if (tag === "__none__") filter.tags = { $size: 0 };
   else if (tag) filter.tags = tag;
 
+  // ⭐ Projection: chỉ lấy field cần cho danh sách.
+  //   Bản cũ `.lean()` không projection → tải TOÀN BỘ document (kể cả mảng
+  //   `messages` 800 tin!) rồi mới map sang object nhỏ. Ở 100k user đây là
+  //   nguồn băng thông + đọc DB lớn nhất.
+  //   `messages` bị loại khỏi kết quả → document nhẹ hàng trăm lần.
   let rows = await InboxConversation.find(filter)
     .sort({ updatedTime: -1 })
     .limit(300)
+    .select(
+      "-messages -messageCursor -orderAddress -aiDisabledReason -marketingMessagesByLang"
+    )
     .lean();
 
   if (search) {
@@ -445,8 +548,6 @@ export async function listConversations(
     unreadCount: r.unreadCount,
     tags: r.tags || [],
     participants: r.participants || [],
-    // Không trả messages ở list (rất nặng) — client gọi /messages khi mở hội thoại
-    messageCount: Array.isArray(r.messages) ? r.messages.length : 0,
     // --- Dữ liệu bổ sung từ webhook ---
     optedIn: r.optedIn !== false,
     referralSource: r.referralSource || "",
@@ -472,6 +573,36 @@ export async function getConversation(ownerKey, conversationId, folder = "") {
   }
   if (!r) r = await InboxConversation.findOne(base).lean();
   if (!r) return null;
+
+  // ⭐ ƯU TIÊN đọc tin nhắn từ bảng `inbox_messages` (1 doc/tin).
+  //   Bản cũ trả mảng `messages` nhúng (tối đa 800 tin ≈ 160KB) →
+  //   payload nặng, chậm, tốn băng thông. Bảng mới có projection gọn.
+  let messages = r.messages || [];
+  try {
+    const { InboxMessage } = await import("./models");
+    const rows = await InboxMessage.find({
+      ownerKey,
+      conversationId: String(conversationId),
+    })
+      .sort({ createdTime: -1 })
+      .limit(50)
+      .lean();
+    if (rows.length) {
+      messages = rows
+        .map((m) => ({
+          id: m.messageId,
+          from: m.from,
+          fromName: m.fromName,
+          message: m.message,
+          createdTime: m.createdTime,
+          isMine: !!m.isMine,
+        }))
+        .reverse();
+    }
+  } catch (e) {
+    console.warn("[inbox] getConversation lỗi đọc tin nhắn:", e?.message);
+  }
+
   return {
     id: r.conversationId,
     folder: r.folder || "inbox",
@@ -481,7 +612,7 @@ export async function getConversation(ownerKey, conversationId, folder = "") {
     snippet: r.snippet,
     updatedTime: r.updatedTime,
     tags: r.tags || [],
-    messages: r.messages || [],
+    messages,
     participants: r.participants || [],
     messageCursor: r.messageCursor || "",
     hasMoreMessages: r.hasMoreMessages !== false,
@@ -1205,6 +1336,48 @@ export async function ingestWebhookMessage({
 
   // Cắt bớt tin cũ nếu mảng quá dài (chống phình DB)
   await trimConversationMessages(ownerKey, conversationId);
+
+  // ⭐ Ghi vào bảng `inbox_messages` (1 doc = 1 tin) — nguồn sự thật mới.
+  //   - Cho phép Delta API trả tin mới mà KHÔNG cần gọi Meta Graph API.
+  //   - Cho phép TTL tự dọn tin cũ (giảm storage ~85%).
+  //   Mảng `messages` trong InboxConversation vẫn giữ để tương thích.
+  try {
+    await InboxMessage.create({
+      ownerKey,
+      conversationId,
+      pageId: pid,
+      messageId: mid,
+      from: isEcho ? pid : ps,
+      fromName: isEcho ? pageName || "Page" : "Khách",
+      message: text,
+      createdTime: new Date(createdTime),
+      isMine: isEcho,
+      direction: isEcho ? "echo" : "customer",
+      hasAttachment: attachments.length > 0,
+      attachments,
+    });
+  } catch (e) {
+    // Trùng mid (webhook retry) -> bỏ qua, không phải lỗi nghiêm trọng.
+    if (e?.code !== 11000) {
+      console.warn("[inbox] Không ghi được inbox_messages:", e?.message);
+    }
+  }
+
+  // ⭐ Đặt mốc "đến hạn" cho tiếp thị lại (2 tiếng sau tin khách cuối).
+  //   Nhờ index này, cron chỉ query đúng các hội thoại cần gửi thay vì
+  //   quét toàn bộ user — khác biệt rất lớn ở quy mô 100k user.
+  if (!isEcho) {
+    try {
+      const { scheduleMarketingFor } = await import("./scheduleService");
+      const { getChatbotConfig } = await import("./chatbotService");
+      const cfg = await getChatbotConfig(ownerKey, pid);
+      const intervalMs =
+        Number(cfg.marketingIntervalMs) || 2 * 60 * 60 * 1000;
+      await scheduleMarketingFor(ownerKey, conversationId, intervalMs);
+    } catch (e) {
+      console.warn("[inbox] Không đặt được mốc tiếp thị:", e?.message);
+    }
+  }
 
   // Đẩy xuống client đang mở SSE
   emitInboxEvent({
@@ -2172,21 +2345,30 @@ export async function handleWebhookPayload(body) {
           else if (r.duplicated) result.skipped += 1;
           else if (r.reason) result.errors.push(`${pageId}: ${r.reason}`);
 
-          // --- Auto-reply AI ---
-          // Chỉ chạy với tin INBOUND (khách nhắn). Tin echo (Page tự gửi từ
-          // thiết bị khác) không được trả lời lại.
+          // --- Auto-reply AI (FAST PATH) ---
+          // ⚠️ KHÔNG chạy pipeline đồng bộ trong webhook!
+          //   Pipeline gồm: gọi LLM (2-8s) + OCR ảnh + gửi tin qua Meta
+          //   (1-3s) → tổng có thể > 20s (timeout của Meta).
+          //   Khi vượt timeout, Meta RETRY → chạy lại → tốn GẤP ĐÔI LLM +
+          //   gửi tin trùng. Ở 100k user đây là lãng phí lớn nhất.
+          //
+          //   Nay: chỉ enqueue job (<10ms) → worker xử lý nền.
+          //   Xem `src/lib/jobQueue.js`.
           if (r.ok && !r.duplicated && !isEcho && r.conversationId) {
-            // Dynamic import để tránh vòng import vòng:
-            //   inboxService -> autoReply -> inboxService
             try {
-              const { dispatchAutoReply } = await import("./autoReply");
-              const ar = await dispatchAutoReply({
+              const { enqueueAutoReply } = await import("./jobQueue");
+              const jr = await enqueueAutoReply({
                 ownerKey: owner.ownerKey,
                 pageId,
                 conversationId: r.conversationId,
                 msgId: String(message.mid || ""),
               });
-              if (ar.ok) result.autoReplied += 1;
+              if (jr.ok) result.autoReplied += 1;
+              else if (jr.reason && jr.reason !== "duplicate") {
+                result.errors.push(
+                  `${pageId}/${owner.ownerKey} [auto-reply]: ${jr.reason}`
+                );
+              }
             } catch (e) {
               result.errors.push(
                 `${pageId}/${owner.ownerKey} [auto-reply]: ${e?.message}`

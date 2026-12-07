@@ -11,6 +11,7 @@
 
 import { connectDB } from "./db";
 import { ChatbotConfig, ChatbotMarketingLog, ChatbotRun } from "./models";
+import { cached, cacheDelPattern } from "./redis";
 import {
   MARKETING_DEFAULTS,
   getMarketingTemplates,
@@ -19,6 +20,21 @@ import {
 } from "./marketingTemplates";
 
 export { MARKETING_DEFAULTS, getMarketingTemplates, normalizeMarketingItem, normalizeMarketingList };
+
+/**
+ * TTL cache cấu hình chatbot.
+ *
+ * Ở 100k user, `getChatbotConfig()` được gọi rất nhiều lần:
+ *   - mỗi tin nhắn đến (auto-reply)
+ *   - mỗi vòng cron marketing
+ *   - mỗi lần mở UI
+ * Mỗi lần = 2 query MongoDB (`findOne` global + `findOne` per-Page).
+ *
+ * Cache 60s giảm ~95% số query (config hầu như không đổi).
+ * Khi lưu config → xoá cache ngay (xem `saveChatbotConfig`).
+ */
+const CONFIG_CACHE_TTL_SEC = 60;
+const CONFIG_CACHE_STALE_SEC = 300;
 
 /** Cấu hình AI mặc định (giống `INBOX_AI_DEFAULTS` của extension). */
 export const AI_DEFAULTS = {
@@ -51,46 +67,51 @@ export const DEFAULT_MARKETING_INTERVAL_MS = 2 * 60 * 60 * 1000;
  * @returns {Promise<object>} config đã merge
  */
 export async function getChatbotConfig(ownerKey, pageId = "") {
-  await connectDB();
   const pid = String(pageId || "");
 
-  const [globalRow, pageRow] = await Promise.all([
-    ChatbotConfig.findOne({ ownerKey, pageId: "" }).lean(),
-    pid
-      ? ChatbotConfig.findOne({ ownerKey, pageId: pid }).lean()
-      : Promise.resolve(null),
-  ]);
+  // ⭐ Đọc từ cache (giảm ~95% query MongoDB ở quy mô lớn).
+  const cacheKey = `chatbot:cfg:${ownerKey}:${pid}`;
+  return cached(cacheKey, CONFIG_CACHE_TTL_SEC, CONFIG_CACHE_STALE_SEC, async () => {
+    await connectDB();
 
-  const merged = {
-    ...AI_DEFAULTS,
-    ...(globalRow || {}),
-    ...(pageRow || {}),
-    // Field global luôn đến từ bản ghi global
-    globalSystem: globalRow?.globalSystem || "",
-    globalReplyStyle: globalRow?.globalReplyStyle || "",
-    globalApiKey: globalRow?.globalApiKey || "",
-    marketingMessagesByLang:
-      Object.keys(pageRow?.marketingMessagesByLang || {}).length > 0
-        ? pageRow.marketingMessagesByLang
-        : globalRow?.marketingMessagesByLang || {},
-    pageId: pid,
-  };
+    const [globalRow, pageRow] = await Promise.all([
+      ChatbotConfig.findOne({ ownerKey, pageId: "" }).lean(),
+      pid
+        ? ChatbotConfig.findOne({ ownerKey, pageId: pid }).lean()
+        : Promise.resolve(null),
+    ]);
 
-  // API key: ưu tiên per-Page, fallback global, cuối cùng là biến môi trường.
-  if (!merged.apiKey) merged.apiKey = merged.globalApiKey || "";
-  if (!merged.apiKey && String(process.env.OPENAI_ALLOW_ENV_KEY || "1") !== "0") {
-    merged.apiKey = String(process.env.OPENAI_API_KEY || "").trim();
-  }
-  if (!merged.baseUrl) {
-    merged.baseUrl =
-      String(process.env.OPENAI_BASE_URL || "").trim() ||
-      "https://api.openai.com/v1";
-  }
-  if (!merged.model) {
-    merged.model = String(process.env.OPENAI_MODEL || "").trim() || "gpt-4o-mini";
-  }
+    const merged = {
+      ...AI_DEFAULTS,
+      ...(globalRow || {}),
+      ...(pageRow || {}),
+      // Field global luôn đến từ bản ghi global
+      globalSystem: globalRow?.globalSystem || "",
+      globalReplyStyle: globalRow?.globalReplyStyle || "",
+      globalApiKey: globalRow?.globalApiKey || "",
+      marketingMessagesByLang:
+        Object.keys(pageRow?.marketingMessagesByLang || {}).length > 0
+          ? pageRow.marketingMessagesByLang
+          : globalRow?.marketingMessagesByLang || {},
+      pageId: pid,
+    };
 
-  return merged;
+    // API key: ưu tiên per-Page, fallback global, cuối cùng là biến môi trường.
+    if (!merged.apiKey) merged.apiKey = merged.globalApiKey || "";
+    if (!merged.apiKey && String(process.env.OPENAI_ALLOW_ENV_KEY || "1") !== "0") {
+      merged.apiKey = String(process.env.OPENAI_API_KEY || "").trim();
+    }
+    if (!merged.baseUrl) {
+      merged.baseUrl =
+        String(process.env.OPENAI_BASE_URL || "").trim() ||
+        "https://api.openai.com/v1";
+    }
+    if (!merged.model) {
+      merged.model = String(process.env.OPENAI_MODEL || "").trim() || "gpt-4o-mini";
+    }
+
+    return merged;
+  });
 }
 
 /**
@@ -114,6 +135,13 @@ export async function saveChatbotConfig(ownerKey, pageId, patch, opt = {}) {
     update,
     { upsert: true, new: true }
   ).lean();
+
+  // ⭐ Xoá cache để cấu hình mới có hiệu lực ngay (không đợi TTL).
+  try {
+    await cacheDelPattern(`chatbot:cfg:${ownerKey}:*`);
+  } catch {
+    /* ignore */
+  }
 
   return doc;
 }
